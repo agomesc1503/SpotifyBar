@@ -84,6 +84,10 @@ No hace falta Visual Studio ni el SDK de Windows.
 
 ¿Has encontrado un fallo o tienes una idea? Abre un [issue](https://github.com/agomesc1503/SpotifyBar/issues).
 
+## Licencia
+
+[MIT](LICENSE): puedes usarlo, modificarlo y compartirlo, conservando el aviso de autoría.
+
 ---
 
 *Proyecto personal, sin relación con Spotify AB. Spotify es una marca registrada de Spotify AB.*
