@@ -1,1 +1,20 @@
+#pragma code_page(65001)
 1 24 "app.manifest"
+
+// Conectar la cuenta. Los números coinciden con los de SpotifyBar.cpp.
+100 DIALOGEX 0, 0, 260, 172
+STYLE 0x90C808C8 // centrado, con título y botón de cerrar
+EXSTYLE 0x00040008 // visible en la barra de tareas y por encima
+CAPTION "SpotifyBar: mis otros dispositivos"
+FONT 9, "Segoe UI"
+{
+    LTEXT "Para ver aquí lo que suena en tu móvil u otro equipo, necesitas Spotify Premium y un identificador gratuito:", -1, 10, 10, 240, 20
+    LTEXT "1. Crea una app en el panel de Spotify con esta Redirect URI:", -1, 10, 36, 240, 10
+    EDITTEXT 102, 10, 49, 150, 13, 0x880 // solo lectura
+    PUSHBUTTON "Abrir el panel", 103, 168, 48, 82, 15
+    LTEXT "2. Pega aquí su Client ID (el Client Secret no hace falta):", -1, 10, 74, 240, 10
+    EDITTEXT 101, 10, 87, 240, 13, 0x80
+    LTEXT "3. Se abrirá tu navegador para que des permiso en la página de Spotify. El widget no ve tu contraseña.", -1, 10, 112, 240, 20
+    DEFPUSHBUTTON "Conectar", 1, 118, 148, 64, 16
+    PUSHBUTTON "Cancelar", 2, 186, 148, 64, 16
+}

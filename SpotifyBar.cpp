@@ -1,6 +1,8 @@
 // SpotifyBar: widget mínimo de Spotify para la barra de tareas de Windows 11.
 // Usa los controles multimedia de Windows (SMTC): sin API de Spotify, sin login, sin red.
+// Solo si el usuario conecta su cuenta, SpotifyWeb.h añade lo que suena en otros dispositivos.
 #define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -15,6 +17,7 @@ using std::max;
 using std::min;
 #include <gdiplus.h>
 using namespace Gdiplus;
+#include "SpotifyWeb.h"
 
 // ---------- WinRT: solo las interfaces que hacen falta, sin SDK ----------
 // El orden de los métodos y los GUID salen de Windows.Media.winmd. Los "_n" no se usan.
@@ -146,9 +149,13 @@ template <class T> void Drop(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
 // ---------- Estado ----------
 
-enum { MSG_MANAGER = WM_APP, MSG_SESSIONS, MSG_PLAYBACK, MSG_MEDIA, MSG_PROPS, MSG_ART };
+enum { MSG_MANAGER = WM_APP, MSG_SESSIONS, MSG_PLAYBACK, MSG_MEDIA, MSG_PROPS, MSG_ART, MSG_REMOTE, MSG_LINK, MSG_MENU };
 enum Zone { NONE, INFO, PREV, PLAY, NEXT };
-enum { TICK = 1, MARQUEE = 2, MENU_AUTO = 1, MENU_EXIT = 2 };
+enum { TICK = 1, MARQUEE, DRAG };
+enum { MENU_AUTO = 1, MENU_EXIT, MENU_LOCK, MENU_RESET, MENU_LINK, MENU_WIDTH };
+enum { DIALOG_LINK = 100, EDIT_CLIENT, EDIT_REDIRECT, BUTTON_PANEL };
+enum Side { AUTO, LEFT, RIGHT };                 // respecto al botón Inicio
+enum Grip { IDLE, MOVE, SIZE_LEFT, SIZE_RIGHT }; // qué parte se está arrastrando
 
 HWND hub;  // ventana oculta: recibe avisos y vive todo el programa
 HWND bar;  // el widget; se recrea si se reinicia el Explorador
@@ -160,18 +167,38 @@ IAsyncOp *managerOp, *mediaOp;
 Token playbackToken, mediaToken;
 WPARAM generation;
 
-WCHAR title[256], artist[256];
-Bitmap *art;
-bool playing;
-boolean canNext = 1, canPrev = 1;
+Track local = {L"", L"", nullptr, false, 1, 1, 1}; // Spotify en este PC
+Track remote;                                     // en otro dispositivo
+Track *now;                                       // la que se muestra; nulo si no hay ninguna
+
+// Otros dispositivos: solo con la cuenta conectada
+bool linked, remoteOk, remoteIsPc;
+web::Kind notice; // EXPIRED o DENIED: remote lleva un aviso en vez de una canción
+LONG orders;
+
+// Lo que elige el usuario. Se guarda en el registro, en unidades independientes del zoom (1 = 1 px al 100 %).
+const float NARROWEST = 100, WIDEST = 600;
+struct Settings
+{
+    int side = AUTO;
+    float pos = 0; // LEFT: desde el borde izquierdo de la barra; RIGHT: desde el reloj
+    float width = 320;
+    int locked = 0;
+} settings;
 
 RECT area;
+int side, lowest, highest; // lado que ocupa de verdad y límites de ese hueco
 float scale = 1;
+Grip grip;
+bool dragging;
+POINT grabPoint;
+RECT grabArea;
 bool shown, light;
 Zone hover, pressed;
 float scroll, scrollMax;
 
 void Refresh(bool redraw);
+void ConnectDialog();
 
 // ---------- Spotify ----------
 
@@ -221,9 +248,9 @@ void ReadPlayback(bool force)
         controls->Release();
     }
     info->Release();
-    bool now = status == 4; // Playing
-    if (!force && now == playing && next == canNext && prev == canPrev) return;
-    playing = now; canNext = next; canPrev = prev;
+    bool playing = status == 4;
+    if (!force && playing == local.playing && next == local.canNext && prev == local.canPrev) return;
+    local.playing = playing; local.canNext = next; local.canPrev = prev;
     Refresh(true);
 }
 
@@ -245,8 +272,8 @@ void OnProps()
     HSTRING t = nullptr, a = nullptr;
     props->get_Title(&t);
     props->get_Artist(&a);
-    bool changed = SetText(title, t);
-    changed |= SetText(artist, a);
+    bool changed = SetText(local.title, t);
+    changed |= SetText(local.artist, a);
     if (changed) { scroll = 0; Refresh(true); }
 
     IStreamRef *thumb = nullptr;
@@ -256,7 +283,7 @@ void OnProps()
         if (SUCCEEDED(thumb->OpenReadAsync(&mediaOp)) && mediaOp) Await(mediaOp, IID_StreamDone, MSG_ART, generation);
         thumb->Release();
     }
-    else if (changed) { delete art; art = nullptr; Refresh(true); }
+    else if (changed) { delete local.art; local.art = nullptr; Refresh(true); }
     props->Release();
 }
 
@@ -269,16 +296,10 @@ void OnArt()
     if (FAILED(hr) || !winrt) return;
     if (SUCCEEDED(CreateStreamOverRandomAccessStream(winrt, IID_Stream, (void **)&stream)))
     {
-        Bitmap full(stream);
-        if (full.GetLastStatus() == Ok)
+        if (Bitmap *small = Thumbnail(stream))
         {
-            auto small = new Bitmap(96, 96, PixelFormat32bppPARGB);
-            Graphics g(small);
-            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-            g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-            g.DrawImage(&full, 0, 0, 96, 96);
-            delete art;
-            art = small;
+            delete local.art;
+            local.art = small;
             Refresh(true);
         }
     }
@@ -288,6 +309,7 @@ void OnArt()
 
 void FindSession()
 {
+    bool had = session;
     if (session)
     {
         session->remove_PlaybackInfoChanged(playbackToken);
@@ -322,6 +344,13 @@ void FindSession()
         ReadPlayback(true);
         ReadMedia();
     }
+    else if (had) // se ha cerrado Spotify: olvidar la canción y lo que estuviera a medias
+    {
+        ++generation;
+        Drop(mediaOp);
+        local.title[0] = 0;
+        local.playing = false;
+    }
     Refresh(true);
 }
 
@@ -337,10 +366,85 @@ void OnManager()
     FindSession();
 }
 
+// Elige entre este PC y otro dispositivo. Manda el que esté sonando; en pausa, se queda el que ya se veía.
+void Choose()
+{
+    bool here = session && local.title[0];
+    bool there = linked && remoteOk && !(session && (local.playing || remoteIsPc)) &&
+                 (remote.playing || !here || (now == &remote && !notice));
+    Track *best = there ? &remote : here ? &local : nullptr;
+    if (best != now) scroll = 0;
+    now = best;
+}
+
+void SetNotice(web::Kind kind, const WCHAR *what, const WCHAR *todo)
+{
+    notice = kind;
+    remoteIsPc = false;
+    delete remote.art;
+    remote = {};
+    lstrcpyW(remote.title, what);
+    lstrcpyW(remote.artist, todo);
+}
+
+void OnRemote(web::Update *u)
+{
+    if (u->newArt && linked) { std::swap(remote.art, u->track.art); Refresh(true); }
+    if (linked && u->seq == orders) // si hay órdenes pendientes, esto ya está anticuado
+    {
+        Bitmap *art = remote.art;
+        remoteOk = u->kind != web::NOTHING && u->kind != web::OFFLINE;
+        bool same = u->kind == web::PLAYING && !notice && !lstrcmpW(remote.title, u->track.title) && !lstrcmpW(remote.artist, u->track.artist) &&
+                    remote.playing == u->track.playing && remote.canPlay == u->track.canPlay &&
+                    remote.canNext == u->track.canNext && remote.canPrev == u->track.canPrev;
+        if (u->kind == web::PLAYING && !same)
+        {
+            if (lstrcmpW(remote.title, u->track.title)) scroll = 0;
+            notice = web::PLAYING;
+            remote = u->track;
+            remote.art = art;
+        }
+        remoteIsPc = u->thisPc;
+        if (u->kind == web::EXPIRED) SetNotice(u->kind, L"Conexión caducada", L"Haz clic para volver a conectar");
+        if (u->kind == web::DENIED) SetNotice(u->kind, L"Spotify no da acceso", L"Haz clic para saber por qué");
+        Refresh(!same);
+    }
+    if (u->newArt) delete u->track.art; // la portada anterior, tras el intercambio
+    free(u);
+}
+
+void Command(web::Order order)
+{
+    if (web::Send(order, orders + 1)) orders++;
+}
+
+void ClickRemote(Zone zone)
+{
+    if (zone == PLAY && remote.canPlay)
+    {
+        Command(remote.playing ? web::PAUSE : web::RESUME);
+        remote.playing = !remote.playing; // sin esperar a la red
+        Refresh(true);
+    }
+    if (zone == NEXT && remote.canNext) Command(web::SKIP);
+    if (zone == PREV && remote.canPrev) Command(web::BACK);
+}
+
 void Click(Zone zone)
 {
+    if (now == &remote && notice == web::EXPIRED) { if (zone == INFO) ConnectDialog(); return; }
+    if (now == &remote && notice == web::DENIED)
+    {
+        if (zone == INFO)
+            MessageBoxW(nullptr, L"Spotify ha rechazado la consulta. Comprueba en developer.spotify.com que:\n\n"
+                                 L"• La cuenta que creó la app tiene Premium.\n"
+                                 L"• La cuenta que escucha está en «User Management» de esa app.\n\n"
+                                 L"Se volverá a intentar cada pocos minutos.", L"SpotifyBar", MB_ICONINFORMATION | MB_SETFOREGROUND);
+        return;
+    }
     IAsyncOp *op = nullptr;
     if (zone == INFO) ShellExecuteW(nullptr, nullptr, L"spotify:", nullptr, nullptr, SW_SHOWNORMAL);
+    if (now == &remote) { ClickRemote(zone); return; }
     if (!session) return;
     if (zone == PLAY) session->TryTogglePlayPauseAsync(&op);
     if (zone == NEXT) session->TrySkipNextAsync(&op);
@@ -434,11 +538,11 @@ void Paint(Graphics &g)
     if (right >= x + cover)
     {
         RectF box(x, (h - cover) / 2, cover, cover);
-        if (art)
+        if (now->art)
         {
             GraphicsPath path;
             Round(path, box, 4 * s);
-            TextureBrush brush(art, WrapModeClamp);
+            TextureBrush brush(now->art, WrapModeClamp);
             brush.TranslateTransform(box.X, box.Y);
             brush.ScaleTransform(cover / 96, cover / 96);
             g.FillPath(&brush, &path);
@@ -453,20 +557,20 @@ void Paint(Graphics &g)
         Font titleFont(L"Segoe UI Semibold", 12.5f * s, FontStyleRegular, UnitPixel);
         Font artistFont(L"Segoe UI", 11.5f * s, FontStyleRegular, UnitPixel);
         float w = right - x - 6 * s, line = 17 * s, top = (h - 2 * line) / 2;
-        Text(g, title, titleFont, Ink(255), RectF(x, top, w, line));
-        Text(g, artist, artistFont, Ink(175), RectF(x, top + line, w, line));
+        Text(g, now->title, titleFont, Ink(255), RectF(x, top, w, line));
+        Text(g, now->artist, artistFont, Ink(175), RectF(x, top + line, w, line));
     }
 
     Font icons(L"Segoe Fluent Icons", 14 * s, FontStyleRegular, UnitPixel);
-    Button(g, icons, 0, L"\uE892", PREV, canPrev);
-    Button(g, icons, 1, playing ? L"\uE769" : L"\uE768", PLAY, true);
-    Button(g, icons, 2, L"\uE893", NEXT, canNext);
+    Button(g, icons, 0, L"\uE892", PREV, now->canPrev);
+    Button(g, icons, 1, now->playing ? L"\uE769" : L"\uE768", PLAY, now->canPlay);
+    Button(g, icons, 2, L"\uE893", NEXT, now->canNext);
 }
 
 void Draw()
 {
     SIZE size = {area.right - area.left, area.bottom - area.top};
-    if (!bar || size.cx <= 0 || size.cy <= 0) return;
+    if (!bar || !now || size.cx <= 0 || size.cy <= 0) return;
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
     bi.bmiHeader.biWidth = size.cx;
@@ -505,29 +609,59 @@ void Draw()
 
 // ---------- Ventana y posición ----------
 
-// Hueco libre entre el borde izquierdo (u otros widgets) y el botón Inicio.
-RECT FreeArea(float s)
+RECT StartButton()
 {
     RECT t, r;
     GetWindowRect(tray, &t);
-    int gap = int(6 * s), widest = int(320 * s), narrowest = int(100 * s);
     HWND button = FindWindowExW(tray, nullptr, L"Start", nullptr);
-    int start = button && GetWindowRect(button, &r) ? r.left : t.left;
+    return button && GetWindowRect(button, &r) ? r : RECT{t.left, t.top, t.left, t.bottom};
+}
 
-    int left = t.left;
-    for (HWND w = nullptr; (w = FindWindowExW(tray, w, nullptr, nullptr));)
-        if (IsWindowVisible(w) && GetWindowRect(w, &r) && r.right > r.left &&
-            r.right - r.left < (t.right - t.left) / 4 && r.right <= start)
-            left = max(left, int(r.right));
-    left += gap;
-    int width = min(widest, start - gap - left);
-    if (width >= narrowest) return {left, t.top, left + width, t.bottom};
+// Hueco libre a un lado de los iconos; deja sus bordes en lowest y highest. Falso si no cabe el widget.
+bool FindGap(int where, float s)
+{
+    RECT t, r, start = StartButton();
+    GetWindowRect(tray, &t);
+    int gap = int(6 * s);
+    if (where == LEFT)
+    {
+        int left = t.left; // después de otros widgets que ya estén ahí
+        for (HWND w = nullptr; (w = FindWindowExW(tray, w, nullptr, nullptr));)
+            if (IsWindowVisible(w) && GetWindowRect(w, &r) && r.right > r.left &&
+                r.right - r.left < (t.right - t.left) / 4 && r.right <= start.left)
+                left = max(left, int(r.right));
+        lowest = left + gap;
+        highest = start.left - gap;
+    }
+    else
+    {
+        // Con los iconos centrados, el último queda tan lejos del borde como Inicio del suyo.
+        // Con los iconos a la izquierda no se sabe dónde acaban: decide el usuario.
+        bool centered = start.left - t.left >= NARROWEST * s;
+        HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr);
+        lowest = (centered ? t.right - (start.left - t.left) : start.right) + gap;
+        highest = (notify && GetWindowRect(notify, &r) ? r.left : t.right) - gap;
+    }
+    return highest - lowest >= int(NARROWEST * s);
+}
 
-    // Iconos alineados a la izquierda: se coloca junto al reloj.
-    HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr);
-    if (start - t.left < narrowest && notify && GetWindowRect(notify, &r))
-        return {r.left - gap - widest, t.top, r.left - gap, t.bottom};
-    return {}; // no cabe: mejor ocultarse que tapar iconos
+// Dónde va el widget según los ajustes. Vacío si no cabe: mejor ocultarse que tapar iconos.
+RECT Place(float s)
+{
+    RECT t;
+    GetWindowRect(tray, &t);
+    side = settings.side == AUTO ? LEFT : settings.side;
+    if (!FindGap(side, s))
+    {
+        side = side == LEFT ? RIGHT : LEFT;
+        if (!FindGap(side, s)) return {};
+    }
+    int width = min(int(settings.width * s + 0.5f), highest - lowest);
+    int offset = int(settings.pos * s + 0.5f);
+    int x = side == RIGHT ? highest - width : lowest;
+    if (side == settings.side) x = side == RIGHT ? x - offset : t.left + offset;
+    x = max(lowest, min(x, highest - width));
+    return {x, t.top, x + width, t.bottom};
 }
 
 bool TaskbarHidden()
@@ -558,6 +692,9 @@ void EnsureWindow()
     shown = false;
     area = {};
     hover = pressed = NONE;
+    grip = IDLE;
+    dragging = false;
+    KillTimer(hub, DRAG);
     if (!tray) return; // el Explorador se está reiniciando
     // La barra de tareas es la dueña: así el widget siempre queda por encima de ella.
     bar = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"SpotifyBar", L"SpotifyBar",
@@ -567,12 +704,16 @@ void EnsureWindow()
 void Refresh(bool redraw)
 {
     EnsureWindow();
+    Choose();
     if (!bar) return;
-    bool visible = session && title[0] && !TaskbarHidden();
+    bool hidden = TaskbarHidden(), visible = now && !hidden;
+    // Solo se pregunta a Spotify cuando puede servir de algo.
+    if (session && local.playing) remoteOk = false;
+    web::Watch(linked && !hidden && !(session && local.playing));
     if (visible)
     {
         float dpi = GetDpiForWindow(tray) / 96.0f;
-        RECT r = FreeArea(dpi);
+        RECT r = Place(dpi);
         if (!EqualRect(&r, &area) || dpi != scale) { area = r; scale = dpi; redraw = true; }
         visible = !IsRectEmpty(&area);
     }
@@ -612,6 +753,27 @@ void ToggleAutostart()
     else RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"SpotifyBar", REG_SZ, exe, (lstrlenW(exe) + 1) * sizeof(WCHAR));
 }
 
+// Si se mueve el .exe, basta con abrirlo una vez para que el arranque apunte al sitio nuevo.
+void RepairAutostart()
+{
+    if (!RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"SpotifyBar", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) && !Autostart())
+        ToggleAutostart();
+}
+
+void SaveSettings()
+{
+    RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Layout", REG_BINARY, &settings, sizeof(settings));
+}
+
+void LoadSettings()
+{
+    Settings v;
+    DWORD size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Layout", RRF_RT_REG_BINARY, nullptr, &v, &size) || size != sizeof(v)) return;
+    if (v.side < AUTO || v.side > RIGHT || !(v.pos >= 0 && v.pos < 20000) || !(v.width >= NARROWEST && v.width <= WIDEST)) return;
+    settings = v;
+}
+
 void ReadTheme()
 {
     DWORD value = 0, size = sizeof(value);
@@ -620,11 +782,90 @@ void ReadTheme()
     light = value == 1;
 }
 
+INT_PTR CALLBACK DialogProc(HWND h, UINT m, WPARAM w, LPARAM)
+{
+    WCHAR id[64] = L"";
+    switch (m)
+    {
+    case WM_INITDIALOG:
+    {
+        DWORD size = sizeof(id);
+        RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"ClientId", RRF_RT_REG_SZ, nullptr, id, &size);
+        SetDlgItemTextW(h, EDIT_CLIENT, id);
+        SetDlgItemTextW(h, EDIT_REDIRECT, L"http://127.0.0.1:8000/callback");
+        SetForegroundWindow(h);
+        SetFocus(GetDlgItem(h, EDIT_CLIENT));
+        return FALSE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(w) == BUTTON_PANEL)
+            ShellExecuteW(h, nullptr, L"https://developer.spotify.com/dashboard", nullptr, nullptr, SW_SHOWNORMAL);
+        if (LOWORD(w) == IDCANCEL) EndDialog(h, 0);
+        if (LOWORD(w) == IDOK)
+        {
+            GetDlgItemTextW(h, EDIT_CLIENT, id, 64);
+            StrTrimW(id, L" \t\r\n");
+            int n = 0;
+            while (iswxdigit(id[n])) n++;
+            if (n != 32 || id[n])
+            {
+                MessageBoxW(h, L"El Client ID son 32 letras y números. Cópialo de la página de tu app en Spotify.", L"SpotifyBar", MB_ICONINFORMATION);
+                return TRUE;
+            }
+            RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"ClientId", REG_SZ, id, (n + 1) * sizeof(WCHAR));
+            AllowSetForegroundWindow(ASFW_ANY); // que el navegador pueda ponerse delante
+            web::Start(hub, MSG_REMOTE, MSG_LINK);
+            web::Send(web::CONNECT, orders, id);
+            EndDialog(h, 1);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void ConnectDialog()
+{
+    static bool open;
+    if (open) return;
+    open = true;
+    DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(DIALOG_LINK), nullptr, DialogProc, 0);
+    open = false;
+}
+
+void Disconnect()
+{
+    linked = remoteOk = false;
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Token");
+    web::Send(web::DISCONNECT, orders);
+    delete remote.art;
+    remote = {};
+    Refresh(true);
+}
+
+void OnLink(bool ok, const WCHAR *problem)
+{
+    if (ok && !linked) { notice = web::PLAYING; remoteOk = false; }
+    linked = ok;
+    Refresh(true);
+    if (problem) MessageBoxW(nullptr, problem, L"SpotifyBar", MB_ICONINFORMATION | MB_SETFOREGROUND);
+}
+
 void ShowMenu()
 {
     POINT p;
     GetCursorPos(&p);
     HMENU menu = CreatePopupMenu();
+    static const struct { const WCHAR *name; float width; } SIZES[] = {
+        {L"Compacto (solo botones)", NARROWEST}, {L"Pequeño", 200}, {L"Mediano", 320}, {L"Grande", 450}};
+    HMENU sizes = CreatePopupMenu();
+    for (int i = 0; i < 4; i++)
+        AppendMenuW(sizes, settings.width == SIZES[i].width ? MF_CHECKED : 0, MENU_WIDTH + i, SIZES[i].name);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)sizes, L"Tamaño");
+    AppendMenuW(menu, settings.locked ? MF_CHECKED : 0, MENU_LOCK, L"Bloquear posición y tamaño");
+    AppendMenuW(menu, 0, MENU_RESET, L"Restablecer posición y tamaño");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    bool connected = linked && notice != web::EXPIRED;
+    AppendMenuW(menu, 0, MENU_LINK, connected ? L"Desconectar mis otros dispositivos" : L"Conectar mis otros dispositivos…");
     AppendMenuW(menu, Autostart() ? MF_CHECKED : 0, MENU_AUTO, L"Iniciar con Windows");
     AppendMenuW(menu, 0, MENU_EXIT, L"Salir");
     SetForegroundWindow(bar); // para que el menú se cierre al hacer clic fuera
@@ -632,6 +873,11 @@ void ShowMenu()
     DestroyMenu(menu);
     if (choice == MENU_AUTO) ToggleAutostart();
     if (choice == MENU_EXIT) PostQuitMessage(0);
+    if (choice == MENU_LOCK) settings.locked = !settings.locked;
+    if (choice == MENU_RESET) settings = Settings();
+    if (choice >= MENU_WIDTH) settings.width = SIZES[choice - MENU_WIDTH].width;
+    if (choice >= MENU_LOCK && choice != MENU_LINK) { SaveSettings(); Refresh(false); }
+    if (choice == MENU_LINK) { if (connected) Disconnect(); else ConnectDialog(); }
 }
 
 // ---------- Mensajes ----------
@@ -643,23 +889,118 @@ void SetHover(Zone zone)
     Draw();
 }
 
+POINT MousePoint() // en pantalla, en el momento del mensaje
+{
+    DWORD p = GetMessagePos();
+    return {GET_X_LPARAM(p), GET_Y_LPARAM(p)};
+}
+
+Grip GripAt(int x)
+{
+    int edge = int(6 * scale);
+    return settings.locked ? IDLE : x < edge ? SIZE_LEFT : x >= Width() - edge ? SIZE_RIGHT : MOVE;
+}
+
+void TrackLeave()
+{
+    TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, bar, 0};
+    TrackMouseEvent(&t);
+}
+
+// Traduce el arrastre a ajustes; Place() se encarga de los límites.
+void Drag(int dx)
+{
+    RECT t;
+    GetWindowRect(tray, &t);
+    int left = grabArea.left, right = grabArea.right;
+    int narrowest = int(NARROWEST * scale), widest = int(WIDEST * scale);
+    if (grip == MOVE)
+    {
+        // Al pasar el centro por encima de Inicio, salta al otro lado si hay sitio.
+        RECT start = StartButton();
+        left += dx;
+        right += dx;
+        int wanted = (left + right) / 2 < (start.left + start.right) / 2 ? LEFT : RIGHT;
+        if (FindGap(wanted, scale)) side = wanted;
+        else FindGap(side, scale);
+        int width = min(right - left, highest - lowest);
+        left = max(lowest, min(left, highest - width));
+        right = left + width;
+    }
+    else if (grip == SIZE_LEFT) left = max(max(lowest, right - widest), min(left + dx, right - narrowest));
+    else right = min(min(highest, left + widest), max(right + dx, left + narrowest));
+
+    // Estirar el borde derecho no fija la posición si aún es la automática.
+    if (grip != SIZE_RIGHT || settings.side != AUTO || side == RIGHT)
+    {
+        settings.side = side;
+        settings.pos = max(0, side == LEFT ? int(left - t.left) : highest - right) / scale;
+    }
+    if (grip != MOVE) settings.width = max(NARROWEST, min(WIDEST, (right - left) / scale));
+    Refresh(false);
+}
+
+void EndDrag()
+{
+    KillTimer(hub, DRAG);
+    if (dragging) SaveSettings();
+    grip = IDLE;
+    dragging = false;
+    ReleaseCapture();
+    TrackLeave(); // si el ratón acabó fuera, avisa enseguida
+}
+
+// Sigue el cursor con un temporizador: la captura del ratón se comparte con el Explorador y puede perderse.
+void DragTick()
+{
+    POINT p;
+    GetCursorPos(&p);
+    int dx = p.x - grabPoint.x;
+    if (!dragging && abs(dx) >= (grip == MOVE ? 8 : 2) * scale)
+    {
+        dragging = true;
+        pressed = NONE; // ya no es un clic
+        SetHover(NONE);
+    }
+    if (dragging)
+    {
+        SetCursor(LoadCursorW(nullptr, (PCWSTR)(grip == MOVE ? IDC_SIZEALL : IDC_SIZEWE)));
+        Drag(dx);
+    }
+    if (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) >= 0) EndDrag();
+}
+
 LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
     {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE; // no robar el foco
     case WM_MOUSEMOVE:
-        if (!hover)
-        {
-            TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, h, 0};
-            TrackMouseEvent(&t);
-        }
+        if (grip) return 0; // lo lleva DragTick
+        if (!hover) TrackLeave();
         SetHover(HitTest(GET_X_LPARAM(l)));
         return 0;
-    case WM_MOUSELEAVE: pressed = NONE; SetHover(NONE); return 0;
-    case WM_LBUTTONDOWN: pressed = HitTest(GET_X_LPARAM(l)); Draw(); return 0;
+    case WM_MOUSELEAVE: if (!grip) { pressed = NONE; SetHover(NONE); } return 0;
+    case WM_SETCURSOR:
+    {
+        Grip g = GripAt(MousePoint().x - area.left);
+        SetCursor(LoadCursorW(nullptr, (PCWSTR)(g == SIZE_LEFT || g == SIZE_RIGHT ? IDC_SIZEWE : IDC_ARROW)));
+        return TRUE;
+    }
+    case WM_LBUTTONDOWN:
+        pressed = HitTest(GET_X_LPARAM(l));
+        grip = GripAt(GET_X_LPARAM(l));
+        grabPoint = MousePoint();
+        grabArea = area;
+        SetCapture(h);
+        if (grip) SetTimer(hub, DRAG, 15, nullptr);
+        Draw();
+        return 0;
     case WM_LBUTTONUP:
     {
+        bool dragged = dragging;
+        EndDrag();
+        if (dragged) return 0;
         Zone zone = HitTest(GET_X_LPARAM(l));
         bool click = zone == pressed;
         pressed = NONE;
@@ -684,6 +1025,7 @@ LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (scroll > scrollMax + 90 * scale) scroll = 0;
             Draw();
         }
+        else if (w == DRAG) { if (grip) DragTick(); }
         else { RequestManager(); Refresh(false); }
         return 0;
     case MSG_MANAGER: if (managerOp) OnManager(); return 0;
@@ -692,6 +1034,9 @@ LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case MSG_MEDIA: ReadMedia(); return 0;
     case MSG_PROPS: if (w == generation && mediaOp) OnProps(); return 0;
     case MSG_ART: if (w == generation && mediaOp) OnArt(); return 0;
+    case MSG_REMOTE: OnRemote((web::Update *)l); return 0;
+    case MSG_LINK: OnLink(w, (const WCHAR *)l); return 0;
+    case MSG_MENU: if (bar) ShowMenu(); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -699,7 +1044,16 @@ LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM w, LPARAM l)
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 {
     CreateMutexW(nullptr, TRUE, L"SpotifyBar.SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        // Ya está abierto, quizá oculto porque no suena nada: se muestra su menú.
+        HWND other = FindWindowExW(HWND_MESSAGE, nullptr, L"SpotifyBarHub", nullptr);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(other, &pid);
+        AllowSetForegroundWindow(pid);
+        if (other) PostMessageW(other, MSG_MENU, 0, 0);
+        return 0;
+    }
     RoInitialize(RO_INIT_SINGLETHREADED);
     ULONG_PTR gdiplus;
     GdiplusStartupInput input;
@@ -717,6 +1071,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     hub = CreateWindowExW(0, L"SpotifyBarHub", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
 
     ReadTheme();
+    LoadSettings();
+    RepairAutostart();
+    linked = web::HasToken();
+    if (linked) web::Start(hub, MSG_REMOTE, MSG_LINK);
     RequestManager();
     SetTimer(hub, TICK, 1000, nullptr);
 
