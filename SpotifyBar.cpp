@@ -173,7 +173,7 @@ Track *now;                                       // la que se muestra; nulo si 
 
 // Otros dispositivos: solo con la cuenta conectada
 bool linked, remoteOk, remoteIsPc;
-web::Kind notice; // EXPIRED o DENIED: remote lleva un aviso en vez de una canción
+web::Kind notice; // EXPIRED, DENIED o HIDDEN: remote lleva un aviso en vez de una canción
 LONG orders;
 
 // Lo que elige el usuario. Se guarda en el registro, en unidades independientes del zoom (1 = 1 px al 100 %).
@@ -407,6 +407,12 @@ void OnRemote(web::Update *u)
         remoteIsPc = u->thisPc;
         if (u->kind == web::EXPIRED) SetNotice(u->kind, L"Conexión caducada", L"Haz clic para volver a conectar");
         if (u->kind == web::DENIED) SetNotice(u->kind, L"Spotify no da acceso", L"Haz clic para saber por qué");
+        if (u->kind == web::HIDDEN)
+        {
+            WCHAR where[256] = L"En ";
+            lstrcatW(where, u->track.artist[0] ? u->track.artist : L"otro dispositivo");
+            SetNotice(u->kind, L"Sesión privada", where);
+        }
         Refresh(!same);
     }
     if (u->newArt) delete u->track.art; // la portada anterior, tras el intercambio
@@ -440,6 +446,14 @@ void Click(Zone zone)
                                  L"• La cuenta que creó la app tiene Premium.\n"
                                  L"• La cuenta que escucha está en «User Management» de esa app.\n\n"
                                  L"Se volverá a intentar cada pocos minutos.", L"SpotifyBar", MB_ICONINFORMATION | MB_SETFOREGROUND);
+        return;
+    }
+    if (now == &remote && notice == web::HIDDEN)
+    {
+        if (zone == INFO)
+            MessageBoxW(nullptr, L"El Spotify de tu otro dispositivo está en sesión privada, y mientras tanto Spotify no comparte lo que suena.\n\n"
+                                 L"Para verlo aquí, desactiva «Sesión privada» en ese dispositivo. En el ordenador está en el menú de tu foto de perfil.",
+                        L"SpotifyBar", MB_ICONINFORMATION | MB_SETFOREGROUND);
         return;
     }
     IAsyncOp *op = nullptr;

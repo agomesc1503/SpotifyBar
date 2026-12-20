@@ -47,7 +47,7 @@ const int CALLBACK_PORT = 8000;
 #define CALLBACK_ENCODED "http%3A%2F%2F127.0.0.1%3A8000%2Fcallback"
 
 enum Order { CONNECT, DISCONNECT, RESUME, PAUSE, SKIP, BACK };
-enum Kind { PLAYING, NOTHING, EXPIRED, DENIED, OFFLINE };
+enum Kind { PLAYING, NOTHING, EXPIRED, DENIED, HIDDEN, OFFLINE }; // HIDDEN: sesión privada
 
 struct Update // lo recibe y lo libera la ventana
 {
@@ -343,6 +343,7 @@ void Post(Kind kind, Update *u = nullptr)
     if (!u) u = (Update *)calloc(1, sizeof(Update));
     if (!u) return;
     u->kind = kind;
+    if (kind != PLAYING && kind != NOTHING) artUrl[0] = 0; // un aviso borra la portada: habrá que enviarla otra vez
     u->seq = seen;
     if (!PostMessageW(target, msgUpdate, 0, (LPARAM)u)) { delete u->track.art; free(u); }
 }
@@ -442,7 +443,16 @@ ULONGLONG Poll(int *result = nullptr)
     if (status == 200 || status == 204) failures = 0;
     if (status == 200 && Get(reply.Text(), "is_playing"))
     {
-        const char *length = Get(Get(reply.Text(), "item"), "duration_ms");
+        const char *item = Get(reply.Text(), "item"), *where = Get(reply.Text(), "device"), *length = Get(item, "duration_ms");
+        if ((!item || *item != '{') && !True(Get(reply.Text(), "is_playing")))
+        {
+            // En sesión privada Spotify no dice qué suena, ni siquiera si suena algo.
+            isPlaying = false;
+            auto u = True(Get(where, "is_private_session")) ? (Update *)calloc(1, sizeof(Update)) : nullptr;
+            if (u) String(Get(where, "name"), u->track.artist, 200);
+            Post(u ? HIDDEN : NOTHING, u);
+            return now + IDLE;
+        }
         ReadPlayer(reply.Text());
         if (!isPlaying) return now + IDLE;
         int left = length ? atoi(length) - progress : ACTIVE;

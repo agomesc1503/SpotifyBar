@@ -52,6 +52,8 @@ Cada persona usa su propio Client ID porque Spotify limita las apps personales a
 - **Tu cuenta sigue siendo tuya.** El widget no ve tu contraseña. Solo pide permiso para leer y controlar la reproducción, y lo guarda cifrado en tu usuario de Windows.
 - **Para quitarlo,** elige **Desconectar mis otros dispositivos**. También puedes retirar el permiso desde [las apps de tu cuenta](https://www.spotify.com/account/apps/).
 
+Si el otro dispositivo está en **sesión privada**, Spotify no comparte lo que suena y el widget te avisará. Desactívala allí para verlo.
+
 Algunos dispositivos no admiten control remoto: en ellos verás la canción, pero con los botones apagados.
 
 ## Cómo usarlo
