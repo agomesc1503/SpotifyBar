@@ -3,8 +3,8 @@
 1 ICON "app.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,1,1,0
-PRODUCTVERSION 1,1,1,0
+FILEVERSION 1,1,2,0
+PRODUCTVERSION 1,1,2,0
 FILEOS 0x40004
 FILETYPE 1
 {
@@ -14,12 +14,12 @@ FILETYPE 1
         {
             VALUE "CompanyName", "agomesc1503"
             VALUE "FileDescription", "SpotifyBar: widget de Spotify para la barra de tareas"
-            VALUE "FileVersion", "1.1.1"
+            VALUE "FileVersion", "1.1.2"
             VALUE "InternalName", "SpotifyBar"
             VALUE "LegalCopyright", "© 2026 agomesc1503. Licencia MIT"
             VALUE "OriginalFilename", "SpotifyBar.exe"
             VALUE "ProductName", "SpotifyBar"
-            VALUE "ProductVersion", "1.1.1"
+            VALUE "ProductVersion", "1.1.2"
             VALUE "Comments", "Código fuente: https://github.com/agomesc1503/SpotifyBar"
         }
     }

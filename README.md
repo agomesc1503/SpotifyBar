@@ -48,7 +48,7 @@ Puede ir a cualquiera de los dos lados de los iconos, siempre que haya hueco. Co
 Cada persona usa su propio Client ID porque Spotify limita las apps personales a unos pocos usuarios.
 
 - **Manda lo que esté sonando.** Si suena en este PC, verás eso. Si no, lo del otro dispositivo.
-- **Los cambios tardan unos segundos** en aparecer: pregunta cada 5 segundos si suena algo y cada 15 si no.
+- **Los cambios tardan unos segundos** en aparecer: pregunta cada 5 segundos si suena algo o hay una sesión privada, y cada 15 si no.
 - **Tu cuenta sigue siendo tuya.** El widget no ve tu contraseña. Solo pide permiso para leer y controlar la reproducción, y lo guarda cifrado en tu usuario de Windows.
 - **Para quitarlo,** elige **Desconectar mis otros dispositivos**. También puedes retirar el permiso desde [las apps de tu cuenta](https://www.spotify.com/account/apps/).
 

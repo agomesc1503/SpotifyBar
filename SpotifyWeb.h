@@ -451,7 +451,7 @@ ULONGLONG Poll(int *result = nullptr)
             auto u = True(Get(where, "is_private_session")) ? (Update *)calloc(1, sizeof(Update)) : nullptr;
             if (u) String(Get(where, "name"), u->track.artist, 200);
             Post(u ? HIDDEN : NOTHING, u);
-            return now + IDLE;
+            return now + (u ? ACTIVE : IDLE); // para enterarse pronto de que la sesión ya no es privada
         }
         ReadPlayer(reply.Text());
         if (!isPlaying) return now + IDLE;
