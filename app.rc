@@ -1,5 +1,30 @@
 #pragma code_page(65001)
 1 24 "app.manifest"
+1 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
+FILEOS 0x40004
+FILETYPE 1
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "0C0A04B0" // español, Unicode
+        {
+            VALUE "CompanyName", "agomesc1503"
+            VALUE "FileDescription", "SpotifyBar: widget de Spotify para la barra de tareas"
+            VALUE "FileVersion", "1.1.0"
+            VALUE "InternalName", "SpotifyBar"
+            VALUE "LegalCopyright", "© 2026 agomesc1503. Licencia MIT"
+            VALUE "OriginalFilename", "SpotifyBar.exe"
+            VALUE "ProductName", "SpotifyBar"
+            VALUE "ProductVersion", "1.1.0"
+            VALUE "Comments", "Código fuente: https://github.com/agomesc1503/SpotifyBar"
+        }
+    }
+    BLOCK "VarFileInfo" { VALUE "Translation", 0x0C0A, 1200 }
+}
 
 // Conectar la cuenta. Los números coinciden con los de SpotifyBar.cpp.
 100 DIALOGEX 0, 0, 260, 172

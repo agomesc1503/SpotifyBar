@@ -793,6 +793,7 @@ INT_PTR CALLBACK DialogProc(HWND h, UINT m, WPARAM w, LPARAM)
         RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"ClientId", RRF_RT_REG_SZ, nullptr, id, &size);
         SetDlgItemTextW(h, EDIT_CLIENT, id);
         SetDlgItemTextW(h, EDIT_REDIRECT, L"http://127.0.0.1:8000/callback");
+        SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1)));
         SetForegroundWindow(h);
         SetFocus(GetDlgItem(h, EDIT_CLIENT));
         return FALSE;

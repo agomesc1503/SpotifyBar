@@ -4,7 +4,7 @@
 
 ![SpotifyBar mostrando una canción, en reproducción y en pausa](docs/captura.png)
 
-SpotifyBar es un widget para Windows 11 que muestra lo que estás escuchando en Spotify y te deja controlarlo sin cambiar de ventana. Es un único `.exe` de 191 KB, sin instalador. No pide iniciar sesión ni se conecta a internet, salvo que actives el control de [otros dispositivos](#otros-dispositivos-opcional).
+SpotifyBar es un widget para Windows 11 que muestra lo que estás escuchando en Spotify y te deja controlarlo sin cambiar de ventana. Es un único `.exe` de 201 KB, sin instalador. No pide iniciar sesión ni se conecta a internet, salvo que actives el control de [otros dispositivos](#otros-dispositivos-opcional).
 
 ## ¿Por qué existe?
 
@@ -61,7 +61,7 @@ Algunos dispositivos no admiten control remoto: en ellos verás la canción, per
 3. Si quieres que arranque solo: clic derecho en el widget → **Iniciar con Windows**. Si más adelante cambias el `.exe` de carpeta, ábrelo una vez desde la nueva y el arranque se actualizará solo.
 
 > [!NOTE]
-> El `.exe` no está firmado, así que Windows puede mostrar el aviso «Windows protegió su PC». Puedes continuar desde **Más información**, o revisar el código y compilarlo tú.
+> El `.exe` no está firmado, así que Windows puede mostrar el aviso «Windows protegió su PC». Algún antivirus también puede marcarlo por precaución: al ser un programa nuevo y sin firma, los sistemas automáticos no lo conocen. Un nombre como `ML.Attribute` indica una estimación automática, no un virus identificado. Si prefieres no fiarte, revisa el código y [compílalo tú](#compilarlo).
 
 **Para desinstalarlo,** desmarca «Iniciar con Windows», pulsa «Salir» y borra el archivo. Tus ajustes se guardan en la clave `HKEY_CURRENT_USER\Software\SpotifyBar` del registro, que también puedes borrar.
 
@@ -77,7 +77,7 @@ Algunos dispositivos no admiten control remoto: en ellos verás la canción, per
 |---|---|
 | Memoria privada | 4,3 MB (unos 6 MB con otros dispositivos conectados) |
 | CPU | 0,22 s por minuto (un 0,4 % de un núcleo) |
-| Tamaño | 191 KB |
+| Tamaño | 201 KB |
 
 Medido en un solo equipo con Windows 11 y Spotify en reproducción en ese mismo PC. En el tuyo puede variar.
 
