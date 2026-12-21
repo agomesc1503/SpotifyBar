@@ -178,7 +178,7 @@ web::Kind notice; // EXPIRED, DENIED o HIDDEN: remote lleva un aviso en vez de u
 LONG orders;
 
 // Lo que elige el usuario. Se guarda en el registro, en unidades independientes del zoom (1 = 1 px al 100 %).
-const float NARROWEST = 100, WIDEST = 600;
+const float NARROWEST = 100, WIDEST = 600, COMPACT = 148; // COMPACT: portada y botones, sin texto
 struct Settings
 {
     int side = AUTO;
@@ -784,7 +784,8 @@ RECT Place(float s)
         side = side == LEFT ? RIGHT : LEFT;
         if (!FindGap(side, s)) return {};
     }
-    int width = min(int(settings.width * s + 0.5f), highest - lowest);
+    int room = highest - lowest, width = int(settings.width * s + 0.5f);
+    if (width > room) width = min(int(COMPACT * s), room); // no cabe con texto
     int offset = int(settings.pos * s + 0.5f);
     int x = side == RIGHT ? highest - width : lowest;
     if (side == settings.side) x = side == RIGHT ? x - offset : t.left + offset;
