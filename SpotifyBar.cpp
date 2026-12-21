@@ -153,7 +153,7 @@ template <class T> void Drop(T *&p) { if (p) { p->Release(); p = nullptr; } }
 enum { MSG_MANAGER = WM_APP, MSG_SESSIONS, MSG_PLAYBACK, MSG_MEDIA, MSG_PROPS, MSG_ART, MSG_REMOTE, MSG_LINK, MSG_MENU, MSG_BUTTONS };
 enum Zone { NONE, INFO, PREV, PLAY, NEXT };
 enum { TICK = 1, MARQUEE, DRAG };
-enum { MENU_AUTO = 1, MENU_EXIT, MENU_LOCK, MENU_RESET, MENU_LINK, MENU_WIDTH };
+enum { MENU_AUTO = 1, MENU_EXIT, MENU_LOCK, MENU_RESET, MENU_COMPACT, MENU_LINK, MENU_WIDTH };
 enum { DIALOG_LINK = 100, EDIT_CLIENT, EDIT_REDIRECT, BUTTON_PANEL };
 enum Side { AUTO, LEFT, RIGHT };                 // respecto al botón Inicio
 enum Grip { IDLE, MOVE, SIZE_LEFT, SIZE_RIGHT }; // qué parte se está arrastrando
@@ -186,6 +186,7 @@ struct Settings
     float width = 320;
     int locked = 0;
 } settings;
+bool compact; // «Portada y botones» elegido a mano. Va en otro valor del registro para no invalidar los ajustes ya guardados
 
 RECT area;
 int side, lowest, highest; // lado que ocupa de verdad y límites de ese hueco
@@ -785,7 +786,7 @@ RECT Place(float s)
         if (!FindGap(side, s)) return {};
     }
     int room = highest - lowest, width = int(settings.width * s + 0.5f);
-    if (width > room) width = min(int(COMPACT * s), room); // no cabe con texto
+    if (compact || width > room) width = min(int(COMPACT * s), room); // elegido a mano, o no cabe con texto
     int offset = int(settings.pos * s + 0.5f);
     int x = side == RIGHT ? highest - width : lowest;
     if (side == settings.side) x = side == RIGHT ? x - offset : t.left + offset;
@@ -894,12 +895,17 @@ void RepairAutostart()
 void SaveSettings()
 {
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Layout", REG_BINARY, &settings, sizeof(settings));
+    DWORD on = compact;
+    RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Compact", REG_DWORD, &on, sizeof(on));
 }
 
 void LoadSettings()
 {
     Settings v;
-    DWORD size = sizeof(v);
+    DWORD on = 0, size = sizeof(on);
+    RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Compact", RRF_RT_REG_DWORD, nullptr, &on, &size);
+    compact = on == 1;
+    size = sizeof(v);
     if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Layout", RRF_RT_REG_BINARY, nullptr, &v, &size) || size != sizeof(v)) return;
     if (v.side < AUTO || v.side > RIGHT || !(v.pos >= 0 && v.pos < 20000) || !(v.width >= NARROWEST && v.width <= WIDEST)) return;
     settings = v;
@@ -991,8 +997,9 @@ void ShowMenu()
         {L"Compacto (solo botones)", NARROWEST}, {L"Pequeño", 200}, {L"Mediano", 320}, {L"Grande", 450}};
     HMENU sizes = CreatePopupMenu();
     for (int i = 0; i < 4; i++)
-        AppendMenuW(sizes, settings.width == SIZES[i].width ? MF_CHECKED : 0, MENU_WIDTH + i, SIZES[i].name);
+        AppendMenuW(sizes, !compact && settings.width == SIZES[i].width ? MF_CHECKED : 0, MENU_WIDTH + i, SIZES[i].name);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)sizes, L"Tamaño");
+    AppendMenuW(menu, compact ? MF_CHECKED : 0, MENU_COMPACT, L"Portada y botones\tClic central");
     AppendMenuW(menu, settings.locked ? MF_CHECKED : 0, MENU_LOCK, L"Bloquear posición y tamaño");
     AppendMenuW(menu, 0, MENU_RESET, L"Restablecer posición y tamaño");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1006,6 +1013,8 @@ void ShowMenu()
     if (choice == MENU_AUTO) ToggleAutostart();
     if (choice == MENU_EXIT) PostQuitMessage(0);
     if (choice == MENU_LOCK) settings.locked = !settings.locked;
+    if (choice == MENU_COMPACT) compact = !compact;
+    if (choice == MENU_RESET || choice >= MENU_WIDTH) compact = false;
     if (choice == MENU_RESET) settings = Settings();
     if (choice >= MENU_WIDTH) settings.width = SIZES[choice - MENU_WIDTH].width;
     if (choice >= MENU_LOCK && choice != MENU_LINK) { SaveSettings(); Refresh(false); }
@@ -1092,6 +1101,7 @@ void DragTick()
     {
         dragging = true;
         pressed = NONE; // ya no es un clic
+        if (grip != MOVE) compact = false; // al estirarlo manda el ancho nuevo
         SetHover(NONE);
     }
     if (dragging)
@@ -1140,6 +1150,12 @@ LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (click) Click(zone);
         return 0;
     }
+    case WM_MBUTTONUP: // si no hay sitio para el texto no se vería ningún cambio: mejor no hacer nada
+        if (grip || settings.locked || (!compact && int(settings.width * scale + 0.5f) > highest - lowest)) return 0;
+        compact = !compact;
+        SaveSettings();
+        Refresh(false);
+        return 0;
     case WM_RBUTTONUP: ShowMenu(); return 0;
     case WM_SETTINGCHANGE: settled = false; ReadTheme(); if (shown) Draw(); return 0;
     }
