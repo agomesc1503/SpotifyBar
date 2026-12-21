@@ -12,6 +12,7 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <shcore.h>
+#include <uiautomation.h>
 #include <algorithm>
 using std::max;
 using std::min;
@@ -149,7 +150,7 @@ template <class T> void Drop(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
 // ---------- Estado ----------
 
-enum { MSG_MANAGER = WM_APP, MSG_SESSIONS, MSG_PLAYBACK, MSG_MEDIA, MSG_PROPS, MSG_ART, MSG_REMOTE, MSG_LINK, MSG_MENU };
+enum { MSG_MANAGER = WM_APP, MSG_SESSIONS, MSG_PLAYBACK, MSG_MEDIA, MSG_PROPS, MSG_ART, MSG_REMOTE, MSG_LINK, MSG_MENU, MSG_BUTTONS };
 enum Zone { NONE, INFO, PREV, PLAY, NEXT };
 enum { TICK = 1, MARQUEE, DRAG };
 enum { MENU_AUTO = 1, MENU_EXIT, MENU_LOCK, MENU_RESET, MENU_LINK, MENU_WIDTH };
@@ -621,6 +622,106 @@ void Draw()
     }
 }
 
+// ---------- Botones de la barra ----------
+// En Windows 11 no son ventanas: Widgets, el buscador o las apps solo se ven con UI Automation. Cada lectura
+// pregunta al Explorador y tarda decenas de ms, así que la hace un hilo propio y aquí se guarda el resultado.
+
+struct Buttons
+{
+    HWND tray; // a qué barra pertenecen; cambia si se reinicia el Explorador
+    int count; // 0: no se han podido leer
+    struct Span { int left, right; } at[96]; // de izquierda a derecha
+} buttons;
+
+HANDLE buttonsWake;
+ULONGLONG askedAt;
+bool asking, settled; // settled: dos lecturas iguales, los iconos ya no se están moviendo
+
+void ReadButtons(IUIAutomation *uia, IUIAutomationCondition *filter, IUIAutomationCacheRequest *cache, Buttons &b)
+{
+    IUIAutomationElement *root = nullptr;
+    IUIAutomationElementArray *all = nullptr;
+    int n = 0;
+    if (FAILED(uia->ElementFromHandle(b.tray, &root)) || !root) return;
+    if (SUCCEEDED(root->FindAllBuildCache(TreeScope_Descendants, filter, cache, &all)) && all) all->get_Length(&n);
+    for (int i = 0; i < n && b.count < int(ARRAYSIZE(b.at)); i++)
+    {
+        IUIAutomationElement *button = nullptr;
+        RECT r = {};
+        if (FAILED(all->GetElement(i, &button)) || !button) continue;
+        if (SUCCEEDED(button->get_CachedBoundingRectangle(&r)) && r.right > r.left) b.at[b.count++] = {int(r.left), int(r.right)};
+        button->Release();
+    }
+    std::sort(b.at, b.at + b.count, [](const Buttons::Span &x, const Buttons::Span &y) { return x.left < y.left; });
+    Drop(all);
+    root->Release();
+}
+
+DWORD WINAPI ButtonsThread(void *)
+{
+    IUIAutomation *uia = nullptr;
+    IUIAutomationCondition *filter = nullptr;
+    IUIAutomationCacheRequest *cache = nullptr; // trae todos los rectángulos en una sola llamada
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), (void **)&uia)))
+    {
+        VARIANT type = {};
+        type.vt = VT_I4;
+        type.lVal = UIA_ButtonControlTypeId;
+        uia->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &filter);
+        if (SUCCEEDED(uia->CreateCacheRequest(&cache))) cache->AddProperty(UIA_BoundingRectanglePropertyId);
+    }
+    for (;;)
+    {
+        WaitForSingleObject(buttonsWake, INFINITE);
+        auto b = (Buttons *)calloc(1, sizeof(Buttons));
+        if (!b) continue;
+        b->tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (b->tray && filter && cache) ReadButtons(uia, filter, cache, *b);
+        if (!PostMessageW(hub, MSG_BUTTONS, 0, (LPARAM)b)) free(b);
+    }
+}
+
+void OnButtons(Buttons *b)
+{
+    asking = false;
+    settled = b->tray == buttons.tray && b->count == buttons.count && !memcmp(b->at, buttons.at, sizeof(b->at));
+    buttons = *b;
+    free(b);
+    Refresh(false);
+}
+
+// Pide otra lectura solo si algo ha cambiado. Al abrir o cerrar apps, el Explorador mueve unas ventanas
+// ocultas que sí se pueden consultar gratis. Lo que no las mueve (como Widgets) lo recoge el repaso periódico.
+void WatchButtons()
+{
+    static struct Shape { RECT tray, start, apps, notify; UINT dpi; } last;
+    Shape shape = {};
+    GetWindowRect(tray, &shape.tray);
+    GetWindowRect(FindWindowExW(tray, nullptr, L"Start", nullptr), &shape.start);
+    GetWindowRect(FindWindowExW(tray, nullptr, L"ReBarWindow32", nullptr), &shape.apps);
+    GetWindowRect(FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr), &shape.notify);
+    shape.dpi = GetDpiForWindow(tray);
+    ULONGLONG waited = GetTickCount64() - askedAt;
+    if (asking)
+    {
+        if (waited > 5000) { buttons.tray = tray; buttons.count = 0; } // el Explorador no contesta: sin UI Automation
+        return;
+    }
+    bool same = buttons.tray == tray && !memcmp(&shape, &last, sizeof(shape));
+    if (same && waited < (!buttons.count ? 5000 : settled ? 30000 : 900)) return;
+    last = shape;
+    if (!buttonsWake)
+    {
+        buttonsWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE thread = CreateThread(nullptr, 256 << 10, ButtonsThread, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        if (thread) CloseHandle(thread);
+    }
+    asking = true;
+    askedAt = GetTickCount64();
+    SetEvent(buttonsWake);
+}
+
 // ---------- Ventana y posición ----------
 
 RECT StartButton()
@@ -650,11 +751,24 @@ bool FindGap(int where, float s)
     else
     {
         // Con los iconos centrados, el último queda tan lejos del borde como Inicio del suyo.
-        // Con los iconos a la izquierda no se sabe dónde acaban: decide el usuario.
+        // Con los iconos a la izquierda no se sabe dónde acaban, salvo que se hayan podido leer los botones.
         bool centered = start.left - t.left >= NARROWEST * s;
         HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr);
         lowest = (centered ? t.right - (start.left - t.left) : start.right) + gap;
         highest = (notify && GetWindowRect(notify, &r) ? r.left : t.right) - gap;
+    }
+    if (buttons.count && buttons.tray == tray) // se sabe dónde está cada botón: el hueco más ancho entre ellos
+    {
+        int from = where == LEFT ? lowest - gap : int(start.right), to = highest + gap;
+        lowest = highest = from;
+        for (int i = 0; i <= buttons.count; i++)
+        {
+            int next = i < buttons.count ? min(buttons.at[i].left, to) : to;
+            if (next - from > highest - lowest) { lowest = from; highest = next; }
+            if (i < buttons.count) from = max(from, buttons.at[i].right);
+        }
+        lowest += gap;
+        highest -= gap;
     }
     return highest - lowest >= int(NARROWEST * s);
 }
@@ -724,13 +838,15 @@ void Refresh(bool redraw)
     // Solo se pregunta a Spotify cuando puede servir de algo.
     if (session && local.playing) remoteOk = false;
     web::Watch(linked && !hidden && !(session && local.playing));
-    if (visible)
+    if (visible) WatchButtons();
+    if (visible && buttons.tray == tray) // hasta la primera lectura no se sabe dónde ponerlo
     {
         float dpi = GetDpiForWindow(tray) / 96.0f;
         RECT r = Place(dpi);
         if (!EqualRect(&r, &area) || dpi != scale) { area = r; scale = dpi; redraw = true; }
         visible = !IsRectEmpty(&area);
     }
+    else visible = false;
     if (visible && (redraw || !shown)) Draw();
     if (visible != shown)
     {
@@ -1024,7 +1140,7 @@ LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     }
     case WM_RBUTTONUP: ShowMenu(); return 0;
-    case WM_SETTINGCHANGE: ReadTheme(); if (shown) Draw(); return 0;
+    case WM_SETTINGCHANGE: settled = false; ReadTheme(); if (shown) Draw(); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -1051,6 +1167,7 @@ LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case MSG_ART: if (w == generation && mediaOp) OnArt(); return 0;
     case MSG_REMOTE: OnRemote((web::Update *)l); return 0;
     case MSG_LINK: OnLink(w, (const WCHAR *)l); return 0;
+    case MSG_BUTTONS: OnButtons((Buttons *)l); return 0;
     case MSG_MENU: if (bar) ShowMenu(); return 0;
     }
     return DefWindowProcW(h, m, w, l);
