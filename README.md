@@ -1,6 +1,6 @@
 # SpotifyBar
 
-**La canción que suena, en tu barra de tareas. En unos 4 MB de memoria.**
+**La canción que suena, en tu barra de tareas. En unos 5 MB de memoria.**
 
 ![SpotifyBar mostrando una canción, en reproducción y en pausa](docs/captura.png)
 
@@ -23,17 +23,18 @@ La barra de tareas siempre está a la vista y suele tener un hueco libre. Spotif
 | **Ratón sobre la canción** | Si el título o el artista no caben, el texto se desliza |
 | **Arrastrar el widget** | Lo mueve por la barra de tareas |
 | **Arrastrar un borde** | Cambia su ancho |
-| **Clic derecho** | Tamaños predefinidos, bloquear o restablecer la posición, conectar otros dispositivos, iniciar con Windows y salir |
+| **Clic central** | Deja solo la portada y los botones, o vuelve a mostrar el texto |
+| **Clic derecho** | Tamaños predefinidos, solo portada y botones, bloquear o restablecer la posición, conectar otros dispositivos, iniciar con Windows y salir |
 
 ### A tu medida
 
 Hazlo tan ancho o tan pequeño como quieras, y enseñará lo que quepa: primero los botones, luego la portada y después el título y el artista. El widget recuerda cómo lo dejaste, y si ya está a tu gusto puedes bloquearlo para no moverlo sin querer.
 
-Puede ir a cualquiera de los dos lados de los iconos, siempre que haya hueco. Con los iconos alineados a la izquierda, tú decides dónde ponerlo, porque el widget no puede saber dónde termina el último.
+Puede ir a cualquiera de los dos lados de los iconos, siempre que haya hueco, tanto si están centrados como alineados a la izquierda.
 
 ### Sin molestar
 
-- **Se adapta al hueco libre.** Si el botón Inicio se mueve al abrir aplicaciones, el widget se recoloca. Si no cabe, se oculta en lugar de tapar iconos.
+- **Se adapta al hueco libre.** Tiene en cuenta el botón de Widgets, el buscador y los iconos, y se recoloca cuando cambian. Si no cabe con el ancho que elegiste, deja solo la portada y los botones. Si tampoco caben, se oculta en lugar de tapar iconos.
 - **Desaparece cuando no hace falta:** si no hay nada que mostrar o con algo a pantalla completa. Si necesitas su menú mientras está oculto, abre otra vez el `.exe`.
 - **Sigue el tema de Windows,** claro u oscuro.
 
@@ -77,7 +78,7 @@ Algunos dispositivos no admiten control remoto: en ellos verás la canción, per
 
 | | |
 |---|---|
-| Memoria privada | 4,3 MB (unos 6 MB con otros dispositivos conectados) |
+| Memoria privada | 5 MB (unos 7 MB con otros dispositivos conectados) |
 | CPU | 0,22 s por minuto (un 0,4 % de un núcleo) |
 | Tamaño | 201 KB |
 
@@ -85,7 +86,7 @@ Medido en un solo equipo con Windows 11 y Spotify en reproducción en ese mismo 
 
 ## Cómo funciona
 
-Windows ya sabe qué está sonando: es la misma información que aparece junto al control de volumen. SpotifyBar la lee de ahí, mediante los [controles multimedia del sistema](https://learn.microsoft.com/uwp/api/windows.media.control), y envía las órdenes por el mismo camino. Por eso no necesita tu cuenta ni la API de Spotify. Solo los [otros dispositivos](#otros-dispositivos-opcional) usan la [API web de Spotify](https://developer.spotify.com/documentation/web-api), con autorización PKCE.
+Windows ya sabe qué está sonando: es la misma información que aparece junto al control de volumen. SpotifyBar la lee de ahí, mediante los [controles multimedia del sistema](https://learn.microsoft.com/uwp/api/windows.media.control), y envía las órdenes por el mismo camino. Por eso no necesita tu cuenta ni la API de Spotify. Para saber dónde hay sitio, consulta la posición de los botones de la barra con [UI Automation](https://learn.microsoft.com/windows/win32/winauto/entry-uiauto-win32). Solo los [otros dispositivos](#otros-dispositivos-opcional) usan la [API web de Spotify](https://developer.spotify.com/documentation/web-api), con autorización PKCE.
 
 Está escrito en C++ con Win32 y GDI+, sin frameworks, y el código está en [`SpotifyBar.cpp`](SpotifyBar.cpp) (el widget) y [`SpotifyWeb.h`](SpotifyWeb.h) (otros dispositivos).
 
