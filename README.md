@@ -4,7 +4,7 @@
 
 ![SpotifyBar mostrando una canción, en reproducción y en pausa](docs/captura.png)
 
-SpotifyBar es un widget para Windows 11 que muestra lo que estás escuchando en Spotify y te deja controlarlo sin cambiar de ventana. Es un único `.exe` de 212 KB, sin instalador. No pide iniciar sesión ni se conecta a internet, salvo que actives el control de [otros dispositivos](#otros-dispositivos-opcional).
+SpotifyBar es un widget para Windows 11 que muestra lo que estás escuchando en Spotify y te deja controlarlo sin cambiar de ventana. Es un único `.exe` de 219 KB, sin instalador. No pide iniciar sesión, y solo se conecta a internet para [buscar versiones nuevas](#actualizaciones), que puedes desactivar, y para controlar [otros dispositivos](#otros-dispositivos-opcional), si lo activas.
 
 ## ¿Por qué existe?
 
@@ -25,7 +25,7 @@ La barra de tareas siempre está a la vista y suele tener un hueco libre. Spotif
 | **Arrastrar el widget** | Lo mueve por la barra de tareas, también a la de otra pantalla |
 | **Arrastrar un borde** | Cambia su ancho |
 | **Clic central** | Deja solo la portada y los botones, o vuelve a mostrar el texto |
-| **Clic derecho** | Volumen, tamaños predefinidos, solo portada y botones, bloquear o restablecer la posición, conectar otros dispositivos, iniciar con Windows y salir |
+| **Clic derecho** | Volumen, tamaños predefinidos, solo portada y botones, bloquear o restablecer la posición, conectar otros dispositivos, actualizaciones, iniciar con Windows y salir |
 
 ### A tu medida
 
@@ -73,6 +73,12 @@ Algunos dispositivos no admiten control remoto: en ellos verás la canción, per
 
 **Para desinstalarlo,** desmarca «Iniciar con Windows», pulsa «Salir» y borra el archivo. Tus ajustes se guardan en la clave `HKEY_CURRENT_USER\Software\SpotifyBar` del registro, que también puedes borrar.
 
+### Actualizaciones
+
+Al arrancar y una vez al día, el widget pregunta a GitHub si hay una versión nueva. Si la hay, verás un punto verde en la portada y **Actualizar a la versión…** en el menú (clic derecho). Al pulsarlo, descarga el nuevo `.exe`, comprueba que ha llegado intacto, se sustituye y se vuelve a abrir. Conserva tus ajustes y, si algo falla, sigue con la versión que tenías.
+
+**Nunca se actualiza sin que lo pidas.** Para que tampoco busque, desmarca **Actualizaciones → Buscar una vez al día**. Las versiones anteriores a la 2.0.0 no tienen esta función: hay que descargar la nueva a mano una vez.
+
 ### Requisitos
 
 - Windows 11 de 64 bits.
@@ -85,7 +91,7 @@ Algunos dispositivos no admiten control remoto: en ellos verás la canción, per
 |---|---|
 | Memoria privada | 5 MB (unos 7 MB con otros dispositivos conectados) |
 | CPU | 0,22 s por minuto (un 0,4 % de un núcleo) |
-| Tamaño | 212 KB |
+| Tamaño | 219 KB |
 
 Medido en un solo equipo con Windows 11 y Spotify en reproducción en ese mismo PC. En el tuyo puede variar.
 
@@ -93,7 +99,7 @@ Medido en un solo equipo con Windows 11 y Spotify en reproducción en ese mismo 
 
 Windows ya sabe qué está sonando: es la misma información que aparece junto al control de volumen. SpotifyBar la lee de ahí, mediante los [controles multimedia del sistema](https://learn.microsoft.com/uwp/api/windows.media.control), y envía las órdenes por el mismo camino. Por eso no necesita tu cuenta ni la API de Spotify. Para saber dónde hay sitio, consulta la posición de los botones de la barra con [UI Automation](https://learn.microsoft.com/windows/win32/winauto/entry-uiauto-win32). Solo los [otros dispositivos](#otros-dispositivos-opcional) usan la [API web de Spotify](https://developer.spotify.com/documentation/web-api), con autorización PKCE.
 
-Está escrito en C++ con Win32 y GDI+, sin frameworks, y el código está en [`SpotifyBar.cpp`](SpotifyBar.cpp) (el widget) y [`SpotifyWeb.h`](SpotifyWeb.h) (otros dispositivos).
+Está escrito en C++ con Win32 y GDI+, sin frameworks, y el código está en [`SpotifyBar.cpp`](SpotifyBar.cpp) (el widget), [`SpotifyWeb.h`](SpotifyWeb.h) (otros dispositivos) y [`SpotifyUpdate.h`](SpotifyUpdate.h) (actualizaciones).
 
 ## Compilarlo
 

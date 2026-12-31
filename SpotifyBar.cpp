@@ -1,6 +1,7 @@
 // SpotifyBar: widget mínimo de Spotify para la barra de tareas de Windows 11.
-// Usa los controles multimedia de Windows (SMTC): sin API de Spotify, sin login, sin red.
+// Usa los controles multimedia de Windows (SMTC): sin API de Spotify y sin login.
 // Solo si el usuario conecta su cuenta, SpotifyWeb.h añade lo que suena en otros dispositivos.
+// SpotifyUpdate.h busca versiones nuevas en GitHub; se puede desactivar.
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
 #include <windows.h>
@@ -21,6 +22,7 @@ using std::min;
 #include <gdiplus.h>
 using namespace Gdiplus;
 #include "SpotifyWeb.h"
+#include "SpotifyUpdate.h"
 
 // ---------- WinRT: solo las interfaces que hacen falta, sin SDK ----------
 // El orden de los métodos y los GUID salen de Windows.Media.winmd. Los "_n" no se usan.
@@ -152,10 +154,10 @@ template <class T> void Drop(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
 // ---------- Estado ----------
 
-enum { MSG_MANAGER = WM_APP, MSG_SESSIONS, MSG_PLAYBACK, MSG_MEDIA, MSG_PROPS, MSG_ART, MSG_REMOTE, MSG_LINK, MSG_MENU, MSG_BUTTONS };
+enum { MSG_MANAGER = WM_APP, MSG_SESSIONS, MSG_PLAYBACK, MSG_MEDIA, MSG_PROPS, MSG_ART, MSG_REMOTE, MSG_LINK, MSG_MENU, MSG_BUTTONS, MSG_UPDATE };
 enum Zone { NONE, INFO, PREV, PLAY, NEXT };
 enum { TICK = 1, MARQUEE, DRAG, VOLUME_SEND, VOLUME_HIDE };
-enum { MENU_AUTO = 1, MENU_EXIT, MENU_LOCK, MENU_RESET, MENU_COMPACT, MENU_LINK, MENU_WIDTH, MENU_VOLUME = 100 };
+enum { MENU_AUTO = 1, MENU_EXIT, MENU_LOCK, MENU_RESET, MENU_COMPACT, MENU_LINK, MENU_WIDTH, MENU_VOLUME = 100, MENU_UPDATE = 300, MENU_CHECK, MENU_DAILY };
 enum { DIALOG_LINK = 100, EDIT_CLIENT, EDIT_REDIRECT, BUTTON_PANEL };
 enum Side { AUTO, LEFT, RIGHT };                 // respecto al botón Inicio
 enum Grip { IDLE, MOVE, SIZE_LEFT, SIZE_RIGHT }; // qué parte se está arrastrando
@@ -710,6 +712,12 @@ void Paint(Graphics &g)
             g.FillPath(&brush, &path);
         }
         else Fill(g, box, 4 * s, Ink(40));
+        if (update::found.version) // un punto verde: hay una versión nueva en el menú
+        {
+            SolidBrush edge(light ? Color(255, 243, 243, 243) : Color(255, 32, 32, 32)), dot(Color(255, 30, 215, 96));
+            g.FillEllipse(&edge, box.GetRight() - 7 * s, box.Y - 3 * s, 10 * s, 10 * s);
+            g.FillEllipse(&dot, box.GetRight() - 5.5f * s, box.Y - 1.5f * s, 7 * s, 7 * s);
+        }
         x += cover + 9 * s;
     }
 
@@ -1112,6 +1120,8 @@ void SaveSettings()
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Layout", REG_BINARY, &settings, sizeof(settings));
     DWORD on = compact;
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Compact", REG_DWORD, &on, sizeof(on));
+    on = update::automatic;
+    RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Updates", REG_DWORD, &on, sizeof(on));
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Screen", REG_SZ, screen, (lstrlenW(screen) + 1) * sizeof(WCHAR));
 }
 
@@ -1121,6 +1131,10 @@ void LoadSettings()
     DWORD on = 0, size = sizeof(on);
     RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Compact", RRF_RT_REG_DWORD, nullptr, &on, &size);
     compact = on == 1;
+    on = 1;
+    size = sizeof(on);
+    if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Updates", RRF_RT_REG_DWORD, nullptr, &on, &size)) on = 1;
+    update::automatic = on != 0;
     size = sizeof(screen);
     if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Screen", RRF_RT_REG_SZ, nullptr, screen, &size)) screen[0] = 0;
     size = sizeof(v);
@@ -1206,6 +1220,65 @@ void OnLink(bool ok, const WCHAR *problem)
     if (problem) MessageBoxW(nullptr, problem, L"SpotifyBar", MB_ICONINFORMATION | MB_SETFOREGROUND);
 }
 
+// ---------- Actualizaciones ----------
+
+HANDLE instance; // impide abrir el widget dos veces
+
+void HoldInstance() { instance = CreateMutexW(nullptr, TRUE, L"SpotifyBar.SingleInstance"); }
+
+void UpdateFailed()
+{
+    if (MessageBoxW(nullptr, L"No se ha podido actualizar. El widget sigue funcionando con la versión de antes.\n\n"
+                             L"¿Quieres abrir la página de descarga para hacerlo a mano?", L"SpotifyBar", MB_ICONWARNING | MB_YESNO | MB_SETFOREGROUND) == IDYES)
+        ShellExecuteW(nullptr, nullptr, update::PAGE, nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// Abre la versión nueva, que ya está en el sitio de esta. Si no arranca, por ejemplo por el antivirus, deja la de antes.
+void Restart()
+{
+    WCHAR exe[MAX_PATH + 16];
+    STARTUPINFOW start = {sizeof(start)};
+    PROCESS_INFORMATION process;
+    update::Beside(exe, L"");
+    CloseHandle(instance); // si no, la nueva creería que el widget ya está abierto
+    UINT mode = SetErrorMode(SEM_FAILCRITICALERRORS); // sin avisos de Windows que dejen el widget esperando
+    bool opened = CreateProcessW(exe, nullptr, nullptr, nullptr, FALSE, CREATE_DEFAULT_ERROR_MODE, nullptr, nullptr, &start, &process);
+    SetErrorMode(mode);
+    if (opened)
+    {
+        if (bar && IsWindow(bar)) DestroyWindow(bar);
+        ExitProcess(0);
+    }
+    HoldInstance();
+    update::Undo();
+    UpdateFailed();
+}
+
+void OnUpdate(update::Result result, update::Release *r)
+{
+    WCHAR version[32], text[200];
+    bool answer = update::asked;
+    update::busy = update::asked = false;
+    if (result == update::AVAILABLE) update::found = *r;
+    if (result == update::UP_TO_DATE) update::found = {};
+    free(r);
+    if (result == update::INSTALLED) { Restart(); return; }
+    if (result == update::FAILED) { UpdateFailed(); return; }
+    if (shown) Draw();
+    if (!answer) return;
+    if (result == update::AVAILABLE)
+    {
+        update::Name(update::found.version, version);
+        wsprintfW(text, L"Hay una versión nueva, la %s. ¿Quieres actualizar ahora?\n\nEl widget se cerrará un momento y volverá a abrirse.", version);
+        if (MessageBoxW(nullptr, text, L"SpotifyBar", MB_ICONQUESTION | MB_YESNO | MB_SETFOREGROUND) == IDYES) update::Launch(update::InstallThread);
+        return;
+    }
+    update::Name(update::Current(), version);
+    if (result == update::UP_TO_DATE) wsprintfW(text, L"Ya tienes la última versión, la %s.", version);
+    else lstrcpyW(text, L"No se ha podido consultar GitHub. Comprueba la conexión y vuelve a intentarlo.");
+    MessageBoxW(nullptr, text, L"SpotifyBar", MB_ICONINFORMATION | MB_SETFOREGROUND);
+}
+
 void ShowMenu()
 {
     POINT p;
@@ -1213,6 +1286,14 @@ void ShowMenu()
     HMENU menu = CreatePopupMenu();
     static const struct { const WCHAR *name; float width; } SIZES[] = {
         {L"Compacto (solo botones)", NARROWEST}, {L"Pequeño", 200}, {L"Mediano", 320}, {L"Grande", 450}};
+    WCHAR version[32], text[80];
+    if (update::found.version)
+    {
+        update::Name(update::found.version, version);
+        wsprintfW(text, update::busy ? L"Actualizando a la versión %s…" : L"Actualizar a la versión %s", version);
+        AppendMenuW(menu, update::busy ? MF_GRAYED : 0, MENU_UPDATE, text);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
     HMENU sizes = CreatePopupMenu();
     for (int i = 0; i < 4; i++)
         AppendMenuW(sizes, !compact && settings.width == SIZES[i].width ? MF_CHECKED : 0, MENU_WIDTH + i, SIZES[i].name);
@@ -1233,10 +1314,20 @@ void ShowMenu()
     bool connected = linked && notice != web::EXPIRED;
     AppendMenuW(menu, 0, MENU_LINK, connected ? L"Desconectar mis otros dispositivos" : L"Conectar mis otros dispositivos…");
     AppendMenuW(menu, Autostart() ? MF_CHECKED : 0, MENU_AUTO, L"Iniciar con Windows");
+    HMENU updates = CreatePopupMenu();
+    update::Name(update::Current(), version);
+    wsprintfW(text, L"Versión %s", version);
+    AppendMenuW(updates, MF_GRAYED, 0, text);
+    AppendMenuW(updates, update::busy ? MF_GRAYED : 0, MENU_CHECK, L"Buscar ahora");
+    AppendMenuW(updates, update::automatic ? MF_CHECKED : 0, MENU_DAILY, L"Buscar una vez al día");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)updates, L"Actualizaciones");
     AppendMenuW(menu, 0, MENU_EXIT, L"Salir");
     SetForegroundWindow(bar); // para que el menú se cierre al hacer clic fuera
     int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, p.x, p.y, 0, bar, nullptr);
     DestroyMenu(menu);
+    if (choice == MENU_UPDATE) { update::Launch(update::InstallThread); return; }
+    if (choice == MENU_CHECK) { update::asked = true; update::Launch(update::CheckThread); return; }
+    if (choice == MENU_DAILY) { update::automatic = !update::automatic; SaveSettings(); return; }
     if (choice >= MENU_VOLUME) { ChangeVolume(choice - MENU_VOLUME, false); return; }
     if (choice == MENU_AUTO) ToggleAutostart();
     if (choice == MENU_EXIT) PostQuitMessage(0);
@@ -1413,7 +1504,7 @@ LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM w, LPARAM l)
         else if (w == DRAG) { if (grip) DragTick(); }
         else if (w == VOLUME_SEND) SendVolume();
         else if (w == VOLUME_HIDE) { HideVolume(); Draw(); }
-        else { RequestManager(); Refresh(false); }
+        else { RequestManager(); Refresh(false); update::Tick(); }
         return 0;
     case MSG_MANAGER: if (managerOp) OnManager(); return 0;
     case MSG_SESSIONS: FindSession(); return 0;
@@ -1424,6 +1515,7 @@ LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case MSG_REMOTE: OnRemote((web::Update *)l); return 0;
     case MSG_LINK: OnLink(w, (const WCHAR *)l); return 0;
     case MSG_BUTTONS: OnButtons((Buttons *)l); return 0;
+    case MSG_UPDATE: OnUpdate(update::Result(w), (update::Release *)l); return 0;
     case MSG_MENU: if (bar) ShowMenu(); return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -1431,7 +1523,7 @@ LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 {
-    CreateMutexW(nullptr, TRUE, L"SpotifyBar.SingleInstance");
+    HoldInstance();
     if (GetLastError() == ERROR_ALREADY_EXISTS)
     {
         // Ya está abierto, quizá oculto porque no suena nada: se muestra su menú.
@@ -1463,6 +1555,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     RepairAutostart();
     linked = web::HasToken();
     if (linked) web::Start(hub, MSG_REMOTE, MSG_LINK);
+    update::Start(hub, MSG_UPDATE);
     RequestManager();
     SetTimer(hub, TICK, 1000, nullptr);
 

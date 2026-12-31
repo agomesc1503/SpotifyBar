@@ -68,8 +68,9 @@ HANDLE wake, thread;
 HWND target;
 UINT msgUpdate, msgLink;
 
+HINTERNET http; // la comparten todos los hilos
+
 // Solo del hilo de red
-HINTERNET http;
 char client[40], refreshToken[2048];
 WCHAR access[4096];
 ULONGLONG accessUntil, blockedUntil, progressAt;
@@ -210,13 +211,14 @@ int Request(const WCHAR *host, const WCHAR *verb, const WCHAR *path, const WCHAR
     out.Clear();
     if (!http)
     {
-        http = WinHttpOpen(L"SpotifyBar", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
-        if (!http) return 0;
-        WinHttpSetTimeouts(http, 5000, 5000, 8000, 8000);
+        HINTERNET opened = WinHttpOpen(L"SpotifyBar", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+        if (!opened) return 0;
+        WinHttpSetTimeouts(opened, 5000, 5000, 8000, 8000);
         DWORD gzip = WINHTTP_DECOMPRESSION_FLAG_ALL;
-        WinHttpSetOption(http, WINHTTP_OPTION_DECOMPRESSION, &gzip, sizeof(gzip));
+        WinHttpSetOption(opened, WINHTTP_OPTION_DECOMPRESSION, &gzip, sizeof(gzip));
         DWORD yes = 1; // sin esto, una red con IPv6 averiado se queda esperando y no llega a probar IPv4
-        WinHttpSetOption(http, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &yes, sizeof(yes));
+        WinHttpSetOption(opened, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &yes, sizeof(yes));
+        if (InterlockedCompareExchangePointer((void **)&http, opened, nullptr)) WinHttpCloseHandle(opened); // otro hilo se adelantó
     }
     DWORD status = 0, size = sizeof(status), n;
     HINTERNET connection = WinHttpConnect(http, host, PORT, 0);
