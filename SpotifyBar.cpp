@@ -13,6 +13,8 @@
 #include <winstring.h>
 #include <shcore.h>
 #include <uiautomation.h>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
 #include <algorithm>
 using std::max;
 using std::min;
@@ -152,15 +154,15 @@ template <class T> void Drop(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
 enum { MSG_MANAGER = WM_APP, MSG_SESSIONS, MSG_PLAYBACK, MSG_MEDIA, MSG_PROPS, MSG_ART, MSG_REMOTE, MSG_LINK, MSG_MENU, MSG_BUTTONS };
 enum Zone { NONE, INFO, PREV, PLAY, NEXT };
-enum { TICK = 1, MARQUEE, DRAG };
-enum { MENU_AUTO = 1, MENU_EXIT, MENU_LOCK, MENU_RESET, MENU_COMPACT, MENU_LINK, MENU_WIDTH };
+enum { TICK = 1, MARQUEE, DRAG, VOLUME_SEND, VOLUME_HIDE };
+enum { MENU_AUTO = 1, MENU_EXIT, MENU_LOCK, MENU_RESET, MENU_COMPACT, MENU_LINK, MENU_WIDTH, MENU_VOLUME = 100 };
 enum { DIALOG_LINK = 100, EDIT_CLIENT, EDIT_REDIRECT, BUTTON_PANEL };
 enum Side { AUTO, LEFT, RIGHT };                 // respecto al botón Inicio
 enum Grip { IDLE, MOVE, SIZE_LEFT, SIZE_RIGHT }; // qué parte se está arrastrando
 
 HWND hub;  // ventana oculta: recibe avisos y vive todo el programa
 HWND bar;  // el widget; se recrea si se reinicia el Explorador
-HWND tray;
+HWND tray; // la barra de tareas donde está: cada pantalla tiene la suya
 
 IManager *manager;
 ISession *session;
@@ -178,15 +180,16 @@ web::Kind notice; // EXPIRED, DENIED o HIDDEN: remote lleva un aviso en vez de u
 LONG orders;
 
 // Lo que elige el usuario. Se guarda en el registro, en unidades independientes del zoom (1 = 1 px al 100 %).
-const float NARROWEST = 100, WIDEST = 600, COMPACT = 148; // COMPACT: portada y botones, sin texto
+const float NARROWEST = 100, WIDEST = 600, COMPACT = 148, READABLE = 200; // COMPACT: portada y botones, sin texto; READABLE: lo mínimo para que el texto sirva
 struct Settings
 {
     int side = AUTO;
-    float pos = 0; // LEFT: desde el borde izquierdo de la barra; RIGHT: desde el reloj
+    float pos = 0; // LEFT: desde el borde izquierdo de la barra; RIGHT: desde el reloj, o desde el borde si la barra no lo tiene aparte
     float width = 320;
     int locked = 0;
 } settings;
 bool compact; // «Portada y botones» elegido a mano. Va en otro valor del registro para no invalidar los ajustes ya guardados
+WCHAR screen[32]; // pantalla elegida, como \\.\DISPLAY2; vacío: la principal
 
 RECT area;
 int side, lowest, highest; // lado que ocupa de verdad y límites de ese hueco
@@ -195,12 +198,15 @@ Grip grip;
 bool dragging;
 POINT grabPoint;
 RECT grabArea;
+float grabScale;
 bool shown, light;
 Zone hover, pressed;
 float scroll, scrollMax;
 
 void Refresh(bool redraw);
 void ConnectDialog();
+void HideVolume();
+void Draw();
 
 // ---------- Spotify ----------
 
@@ -375,7 +381,7 @@ void Choose()
     bool there = linked && remoteOk && !(session && (local.playing || remoteIsPc)) &&
                  (remote.playing || !here || (now == &remote && !notice));
     Track *best = there ? &remote : here ? &local : nullptr;
-    if (best != now) scroll = 0;
+    if (best != now) { scroll = 0; HideVolume(); }
     now = best;
 }
 
@@ -406,6 +412,7 @@ void OnRemote(web::Update *u)
             remote = u->track;
             remote.art = art;
         }
+        if (u->kind == web::PLAYING) remote.volume = u->track.volume;
         remoteIsPc = u->thisPc;
         if (u->kind == web::EXPIRED) SetNotice(u->kind, L"Conexión caducada", L"Haz clic para volver a conectar");
         if (u->kind == web::DENIED) SetNotice(u->kind, L"Spotify no da acceso", L"Haz clic para saber por qué");
@@ -421,9 +428,9 @@ void OnRemote(web::Update *u)
     free(u);
 }
 
-void Command(web::Order order)
+void Command(web::Order order, int value = 0)
 {
-    if (web::Send(order, orders + 1)) orders++;
+    if (web::Send(order, orders + 1, L"", value)) orders++;
 }
 
 void ClickRemote(Zone zone)
@@ -467,6 +474,126 @@ void Click(Zone zone)
     // Spotify decide: pasados unos segundos reinicia la canción; al principio va a la anterior.
     if (zone == PREV) session->TrySkipPreviousAsync(&op);
     Drop(op);
+}
+
+// ---------- Volumen ----------
+// En este PC se cambia el de Spotify en el mezclador de Windows, sin tocar el del resto de programas.
+
+ISimpleAudioVolume *mixer[8]; // las salidas de audio de Spotify; solo mientras se está ajustando
+int mixers;
+bool volumeOn;     // se está enseñando
+int volumeNow;     // -1: no se puede cambiar
+int wheel;         // giro pendiente: los paneles táctiles lo mandan en trocitos
+
+bool IsSpotify(DWORD pid)
+{
+    WCHAR path[MAX_PATH] = L"";
+    DWORD size = MAX_PATH;
+    HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    if (!process) return false;
+    bool ok = QueryFullProcessImageNameW(process, 0, path, &size) && !lstrcmpiW(PathFindFileNameW(path), L"Spotify.exe");
+    CloseHandle(process);
+    return ok;
+}
+
+void AddSessions(IMMDevice *device)
+{
+    IAudioSessionManager2 *sessions = nullptr;
+    IAudioSessionEnumerator *list = nullptr;
+    int n = 0;
+    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void **)&sessions))) return;
+    if (SUCCEEDED(sessions->GetSessionEnumerator(&list)) && list) list->GetCount(&n);
+    for (int i = 0; i < n && mixers < int(ARRAYSIZE(mixer)); i++)
+    {
+        IAudioSessionControl *control = nullptr;
+        IAudioSessionControl2 *who = nullptr;
+        DWORD pid = 0;
+        if (FAILED(list->GetSession(i, &control)) || !control) continue;
+        if (SUCCEEDED(control->QueryInterface(__uuidof(IAudioSessionControl2), (void **)&who))) who->GetProcessId(&pid);
+        if (IsSpotify(pid) && SUCCEEDED(control->QueryInterface(__uuidof(ISimpleAudioVolume), (void **)&mixer[mixers]))) mixers++;
+        Drop(who);
+        control->Release();
+    }
+    Drop(list);
+    sessions->Release();
+}
+
+// Busca Spotify en todas las salidas de audio y devuelve su volumen.
+int OpenMixer()
+{
+    IMMDeviceEnumerator *devices = nullptr;
+    IMMDeviceCollection *outputs = nullptr;
+    UINT n = 0;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void **)&devices))) return -1;
+    if (SUCCEEDED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &outputs)) && outputs) outputs->GetCount(&n);
+    for (UINT i = 0; i < n; i++)
+    {
+        IMMDevice *device = nullptr;
+        if (SUCCEEDED(outputs->Item(i, &device)) && device) AddSessions(device);
+        Drop(device);
+    }
+    Drop(outputs);
+    devices->Release();
+    int loudest = -1;
+    for (int i = 0; i < mixers; i++)
+    {
+        float level = 0;
+        BOOL mute = FALSE;
+        mixer[i]->GetMasterVolume(&level);
+        mixer[i]->GetMute(&mute);
+        loudest = max(loudest, mute ? 0 : int(level * 100 + 0.5f));
+    }
+    return loudest;
+}
+
+bool HasVolume() { return now && !(now == &remote && notice); }
+
+void ChangeVolume(int value, bool relative)
+{
+    if (!HasVolume()) return;
+    if (!volumeOn) volumeNow = now == &remote ? remote.volume : OpenMixer();
+    volumeOn = true;
+    if (volumeNow >= 0)
+    {
+        volumeNow = max(0, min(100, relative ? volumeNow + value : value));
+        for (int i = 0; i < mixers; i++)
+        {
+            mixer[i]->SetMasterVolume(volumeNow / 100.0f, nullptr);
+            if (volumeNow) mixer[i]->SetMute(FALSE, nullptr);
+        }
+        if (now == &remote) SetTimer(hub, VOLUME_SEND, 200, nullptr); // al parar la rueda, para no enviar un aluvión
+    }
+    SetTimer(hub, VOLUME_HIDE, 1500, nullptr);
+    Draw();
+}
+
+void SendVolume()
+{
+    KillTimer(hub, VOLUME_SEND);
+    if (!volumeOn || now != &remote || notice || volumeNow < 0) return;
+    Command(web::VOLUME, volumeNow);
+    remote.volume = volumeNow;
+}
+
+void HideVolume()
+{
+    if (!volumeOn) return;
+    KillTimer(hub, VOLUME_HIDE);
+    KillTimer(hub, VOLUME_SEND);
+    volumeOn = false;
+    wheel = 0;
+    while (mixers) Drop(mixer[--mixers]);
+}
+
+void Wheel(int delta)
+{
+    const int STEP = 5; // por cada muesca de la rueda
+    if ((delta < 0) != (wheel < 0)) wheel = 0;
+    wheel += delta;
+    int change = wheel * STEP / WHEEL_DELTA;
+    if (!change) return;
+    wheel -= change * WHEEL_DELTA / STEP;
+    ChangeVolume(change, true);
 }
 
 // ---------- Dibujo ----------
@@ -539,6 +666,25 @@ void Button(Graphics &g, const Font &icons, int index, const WCHAR *glyph, Zone 
     g.DrawString(glyph, -1, &icons, box, &fmt, &brush);
 }
 
+// Altavoz, barra y porcentaje, en el sitio del artista o de los botones.
+void VolumeLine(Graphics &g, const RectF &box)
+{
+    float s = scale, y = box.Y + box.Height / 2;
+    Font icons(L"Segoe Fluent Icons", 12 * s, FontStyleRegular, UnitPixel), font(L"Segoe UI", 11.5f * s, FontStyleRegular, UnitPixel);
+    Text(g, volumeNow > 0 ? L"\uE767" : L"\uE74F", icons, Ink(175), RectF(box.X, box.Y, 16 * s, box.Height));
+    if (volumeNow < 0) { Text(g, L"No disponible", font, Ink(175), RectF(box.X + 18 * s, box.Y, box.Width - 18 * s, box.Height)); return; }
+    WCHAR percent[16];
+    wsprintfW(percent, L"%d %%", volumeNow);
+    float label = 36 * s, x = box.X + 20 * s, w = min(box.Width - 26 * s - label, 160 * s);
+    if (w >= 12 * s)
+    {
+        Fill(g, RectF(x, y - 2 * s, w, 4 * s), 2 * s, Ink(60));
+        if (volumeNow) Fill(g, RectF(x, y - 2 * s, max(4 * s, w * volumeNow / 100), 4 * s), 2 * s, Ink(230));
+        x += w + 6 * s;
+    }
+    Text(g, percent, font, Ink(230), RectF(x, box.Y, label, box.Height));
+}
+
 void Paint(Graphics &g)
 {
     float s = scale, h = Height();
@@ -568,14 +714,17 @@ void Paint(Graphics &g)
     }
 
     scrollMax = 0;
-    if (right - x >= 36 * s)
+    bool roomy = right - x >= 36 * s;
+    if (roomy)
     {
         Font titleFont(L"Segoe UI Semibold", 12.5f * s, FontStyleRegular, UnitPixel);
         Font artistFont(L"Segoe UI", 11.5f * s, FontStyleRegular, UnitPixel);
         float w = right - x - 6 * s, line = 17 * s, top = (h - 2 * line) / 2;
         Text(g, now->title, titleFont, Ink(255), RectF(x, top, w, line));
-        Text(g, now->artist, artistFont, Ink(175), RectF(x, top + line, w, line));
+        if (volumeOn) VolumeLine(g, RectF(x, top + line, w, line));
+        else Text(g, now->artist, artistFont, Ink(175), RectF(x, top + line, w, line));
     }
+    else if (volumeOn) { VolumeLine(g, RectF(right, (h - 17 * s) / 2, 96 * s, 17 * s)); return; }
 
     Font icons(L"Segoe Fluent Icons", 14 * s, FontStyleRegular, UnitPixel);
     Button(g, icons, 0, L"\uE892", PREV, now->canPrev);
@@ -632,6 +781,7 @@ struct Buttons
     HWND tray; // a qué barra pertenecen; cambia si se reinicia el Explorador
     int count; // 0: no se han podido leer
     struct Span { int left, right; } at[96]; // de izquierda a derecha
+    RECT start; // el botón Inicio, vacío si no se ha encontrado
 } buttons;
 
 HANDLE buttonsWake;
@@ -650,7 +800,13 @@ void ReadButtons(IUIAutomation *uia, IUIAutomationCondition *filter, IUIAutomati
         IUIAutomationElement *button = nullptr;
         RECT r = {};
         if (FAILED(all->GetElement(i, &button)) || !button) continue;
-        if (SUCCEEDED(button->get_CachedBoundingRectangle(&r)) && r.right > r.left) b.at[b.count++] = {int(r.left), int(r.right)};
+        if (SUCCEEDED(button->get_CachedBoundingRectangle(&r)) && r.right > r.left)
+        {
+            BSTR id = nullptr;
+            b.at[b.count++] = {int(r.left), int(r.right)};
+            if (SUCCEEDED(button->get_CachedAutomationId(&id)) && id && !lstrcmpW(id, L"StartButton")) b.start = r;
+            SysFreeString(id);
+        }
         button->Release();
     }
     std::sort(b.at, b.at + b.count, [](const Buttons::Span &x, const Buttons::Span &y) { return x.left < y.left; });
@@ -670,14 +826,18 @@ DWORD WINAPI ButtonsThread(void *)
         type.vt = VT_I4;
         type.lVal = UIA_ButtonControlTypeId;
         uia->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &filter);
-        if (SUCCEEDED(uia->CreateCacheRequest(&cache))) cache->AddProperty(UIA_BoundingRectanglePropertyId);
+        if (SUCCEEDED(uia->CreateCacheRequest(&cache))) 
+        {
+            cache->AddProperty(UIA_BoundingRectanglePropertyId);
+            cache->AddProperty(UIA_AutomationIdPropertyId);
+        }
     }
     for (;;)
     {
         WaitForSingleObject(buttonsWake, INFINITE);
         auto b = (Buttons *)calloc(1, sizeof(Buttons));
         if (!b) continue;
-        b->tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        b->tray = tray;
         if (b->tray && filter && cache) ReadButtons(uia, filter, cache, *b);
         if (!PostMessageW(hub, MSG_BUTTONS, 0, (LPARAM)b)) free(b);
     }
@@ -729,49 +889,60 @@ RECT StartButton()
 {
     RECT t, r;
     GetWindowRect(tray, &t);
+    if (buttons.tray == tray && buttons.start.right) return buttons.start;
     HWND button = FindWindowExW(tray, nullptr, L"Start", nullptr);
     return button && GetWindowRect(button, &r) ? r : RECT{t.left, t.top, t.left, t.bottom};
 }
 
-// Hueco libre a un lado de los iconos; deja sus bordes en lowest y highest. Falso si no cabe el widget.
-bool FindGap(int where, float s)
+// Desde dónde se mide la posición en el lado derecho.
+int RightEnd(float s)
+{
+    RECT t, r;
+    HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr); // solo existe en la barra principal
+    GetWindowRect(tray, &t);
+    return (notify && GetWindowRect(notify, &r) ? r.left : t.right) - int(6 * s);
+}
+
+// Hueco libre a un lado del botón Inicio, esquivando los botones y los widgets de otros programas. Si hay varios,
+// el más cercano al punto pedido o, sin punto, el más ancho. Deja sus bordes en lowest y highest. Falso si no cabe.
+const int ANYWHERE = INT_MIN;
+bool FindGap(int where, float s, int point)
 {
     RECT t, r, start = StartButton();
     GetWindowRect(tray, &t);
-    int gap = int(6 * s);
-    if (where == LEFT)
+    int gap = int(6 * s), narrowest = int(NARROWEST * s), from = t.left, to = start.left;
+    bool known = buttons.count && buttons.tray == tray;
+    if (where != LEFT)
     {
-        int left = t.left; // después de otros widgets que ya estén ahí
-        for (HWND w = nullptr; (w = FindWindowExW(tray, w, nullptr, nullptr));)
-            if (IsWindowVisible(w) && GetWindowRect(w, &r) && r.right > r.left &&
-                r.right - r.left < (t.right - t.left) / 4 && r.right <= start.left)
-                left = max(left, int(r.right));
-        lowest = left + gap;
-        highest = start.left - gap;
+        // Sin conocer los botones: con los iconos centrados, el último queda tan lejos del borde como Inicio del suyo.
+        bool centered = start.left - t.left >= narrowest;
+        from = !known && centered ? t.right - (start.left - t.left) : start.right;
+        to = RightEnd(s) + gap;
     }
-    else
+
+    Buttons::Span taken[ARRAYSIZE(buttons.at) + 16];
+    int n = 0;
+    if (known) while (n < buttons.count) { taken[n] = buttons.at[n]; n++; }
+    DWORD explorer = 0, pid;
+    GetWindowThreadProcessId(tray, &explorer);
+    for (HWND w = nullptr; n < int(ARRAYSIZE(taken)) && (w = FindWindowExW(tray, w, nullptr, nullptr));)
+        if (IsWindowVisible(w) && GetWindowThreadProcessId(w, &pid) && pid != explorer && GetWindowRect(w, &r) && r.right > r.left)
+            taken[n++] = {int(r.left), int(r.right)}; // un widget de otro programa
+    std::sort(taken, taken + n, [](const Buttons::Span &x, const Buttons::Span &y) { return x.left < y.left; });
+
+    int nearest = INT_MAX;
+    lowest = highest = from;
+    for (int i = 0; i <= n; i++)
     {
-        // Con los iconos centrados, el último queda tan lejos del borde como Inicio del suyo.
-        // Con los iconos a la izquierda no se sabe dónde acaban, salvo que se hayan podido leer los botones.
-        bool centered = start.left - t.left >= NARROWEST * s;
-        HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr);
-        lowest = (centered ? t.right - (start.left - t.left) : start.right) + gap;
-        highest = (notify && GetWindowRect(notify, &r) ? r.left : t.right) - gap;
-    }
-    if (buttons.count && buttons.tray == tray) // se sabe dónde está cada botón: el hueco más ancho entre ellos
-    {
-        int from = where == LEFT ? lowest - gap : int(start.right), to = highest + gap;
-        lowest = highest = from;
-        for (int i = 0; i <= buttons.count; i++)
+        int left = from + gap, right = (i < n ? min(taken[i].left, to) : to) - gap;
+        if (right - left >= narrowest)
         {
-            int next = i < buttons.count ? min(buttons.at[i].left, to) : to;
-            if (next - from > highest - lowest) { lowest = from; highest = next; }
-            if (i < buttons.count) from = max(from, buttons.at[i].right);
+            int away = point == ANYWHERE ? 0 : max(0, max(left - point, point - right));
+            if (away < nearest || (away == nearest && right - left > highest - lowest)) { nearest = away; lowest = left; highest = right; }
         }
-        lowest += gap;
-        highest -= gap;
+        if (i < n) from = max(from, taken[i].right);
     }
-    return highest - lowest >= int(NARROWEST * s);
+    return nearest != INT_MAX;
 }
 
 // Dónde va el widget según los ajustes. Vacío si no cabe: mejor ocultarse que tapar iconos.
@@ -779,17 +950,18 @@ RECT Place(float s)
 {
     RECT t;
     GetWindowRect(tray, &t);
+    int offset = int(settings.pos * s + 0.5f);
     side = settings.side == AUTO ? LEFT : settings.side;
-    if (!FindGap(side, s))
+    if (!FindGap(side, s, settings.side == AUTO ? ANYWHERE : side == LEFT ? int(t.left) + offset : RightEnd(s) - offset))
     {
         side = side == LEFT ? RIGHT : LEFT;
-        if (!FindGap(side, s)) return {};
+        if (!FindGap(side, s, ANYWHERE)) return {};
     }
     int room = highest - lowest, width = int(settings.width * s + 0.5f);
-    if (compact || width > room) width = min(int(COMPACT * s), room); // elegido a mano, o no cabe con texto
-    int offset = int(settings.pos * s + 0.5f);
+    if (compact || (width > room && room < int(READABLE * s))) width = int(COMPACT * s); // elegido a mano, o no cabe con texto
+    width = min(width, room);
     int x = side == RIGHT ? highest - width : lowest;
-    if (side == settings.side) x = side == RIGHT ? x - offset : t.left + offset;
+    if (side == settings.side) x = side == RIGHT ? RightEnd(s) - offset - width : t.left + offset;
     x = max(lowest, min(x, highest - width));
     return {x, t.top, x + width, t.bottom};
 }
@@ -812,10 +984,53 @@ bool TaskbarHidden()
     return f.left <= m.left && f.top <= m.top && f.right >= m.right && f.bottom >= m.bottom;
 }
 
+// ---------- Pantallas ----------
+
+const WCHAR SECOND_TRAY[] = L"Shell_SecondaryTrayWnd"; // una por cada pantalla que no es la principal
+
+void ScreenName(HMONITOR monitor, WCHAR (&name)[32])
+{
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    name[0] = 0;
+    if (GetMonitorInfoW(monitor, &mi)) lstrcpynW(name, mi.szDevice, 32);
+}
+
+// La barra de la pantalla elegida. Si no está conectada, la principal; al volver a conectarla, vuelve a ella.
+HWND ChosenTray()
+{
+    if (screen[0])
+        for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, SECOND_TRAY, nullptr));)
+        {
+            WCHAR name[32];
+            ScreenName(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), name);
+            if (!lstrcmpW(name, screen)) return w;
+        }
+    return FindWindowW(L"Shell_TrayWnd", nullptr);
+}
+
+// Elige la pantalla donde está el cursor, si tiene barra de tareas.
+void ChooseScreen(POINT p)
+{
+    HMONITOR monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+    if (monitor == MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST)) return;
+    if (monitor == MonitorFromWindow(FindWindowW(L"Shell_TrayWnd", nullptr), MONITOR_DEFAULTTONEAREST)) { screen[0] = 0; return; }
+    for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, SECOND_TRAY, nullptr));)
+        if (monitor == MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST)) ScreenName(monitor, screen);
+}
+
 void EnsureWindow()
 {
-    HWND current = FindWindowW(L"Shell_TrayWnd", nullptr);
+    HWND current = ChosenTray();
     if (bar && current == tray && IsWindow(bar)) return;
+    if (bar && current && IsWindow(bar) && IsWindow(tray))
+    {
+        // Cambio de pantalla: se conserva la ventana, porque puede que se esté arrastrando.
+        tray = current;
+        SetWindowLongPtrW(bar, GWLP_HWNDPARENT, (LONG_PTR)tray);
+        SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return;
+    }
     if (bar && IsWindow(bar)) DestroyWindow(bar);
     bar = nullptr;
     tray = current;
@@ -897,6 +1112,7 @@ void SaveSettings()
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Layout", REG_BINARY, &settings, sizeof(settings));
     DWORD on = compact;
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Compact", REG_DWORD, &on, sizeof(on));
+    RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Screen", REG_SZ, screen, (lstrlenW(screen) + 1) * sizeof(WCHAR));
 }
 
 void LoadSettings()
@@ -905,6 +1121,8 @@ void LoadSettings()
     DWORD on = 0, size = sizeof(on);
     RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Compact", RRF_RT_REG_DWORD, nullptr, &on, &size);
     compact = on == 1;
+    size = sizeof(screen);
+    if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Screen", RRF_RT_REG_SZ, nullptr, screen, &size)) screen[0] = 0;
     size = sizeof(v);
     if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Layout", RRF_RT_REG_BINARY, nullptr, &v, &size) || size != sizeof(v)) return;
     if (v.side < AUTO || v.side > RIGHT || !(v.pos >= 0 && v.pos < 20000) || !(v.width >= NARROWEST && v.width <= WIDEST)) return;
@@ -999,6 +1217,15 @@ void ShowMenu()
     for (int i = 0; i < 4; i++)
         AppendMenuW(sizes, !compact && settings.width == SIZES[i].width ? MF_CHECKED : 0, MENU_WIDTH + i, SIZES[i].name);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)sizes, L"Tamaño");
+    static const int LEVELS[] = {100, 75, 50, 25, 0};
+    HMENU volume = CreatePopupMenu();
+    for (int level : LEVELS)
+    {
+        WCHAR text[16];
+        wsprintfW(text, L"%d %%", level);
+        AppendMenuW(volume, 0, MENU_VOLUME + level, text);
+    }
+    AppendMenuW(menu, MF_POPUP | (HasVolume() ? 0 : MF_GRAYED), (UINT_PTR)volume, L"Volumen\tRueda del ratón");
     AppendMenuW(menu, compact ? MF_CHECKED : 0, MENU_COMPACT, L"Portada y botones\tClic central");
     AppendMenuW(menu, settings.locked ? MF_CHECKED : 0, MENU_LOCK, L"Bloquear posición y tamaño");
     AppendMenuW(menu, 0, MENU_RESET, L"Restablecer posición y tamaño");
@@ -1010,12 +1237,13 @@ void ShowMenu()
     SetForegroundWindow(bar); // para que el menú se cierre al hacer clic fuera
     int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, p.x, p.y, 0, bar, nullptr);
     DestroyMenu(menu);
+    if (choice >= MENU_VOLUME) { ChangeVolume(choice - MENU_VOLUME, false); return; }
     if (choice == MENU_AUTO) ToggleAutostart();
     if (choice == MENU_EXIT) PostQuitMessage(0);
     if (choice == MENU_LOCK) settings.locked = !settings.locked;
     if (choice == MENU_COMPACT) compact = !compact;
     if (choice == MENU_RESET || choice >= MENU_WIDTH) compact = false;
-    if (choice == MENU_RESET) settings = Settings();
+    if (choice == MENU_RESET) { settings = Settings(); screen[0] = 0; }
     if (choice >= MENU_WIDTH) settings.width = SIZES[choice - MENU_WIDTH].width;
     if (choice >= MENU_LOCK && choice != MENU_LINK) { SaveSettings(); Refresh(false); }
     if (choice == MENU_LINK) { if (connected) Disconnect(); else ConnectDialog(); }
@@ -1049,22 +1277,29 @@ void TrackLeave()
 }
 
 // Traduce el arrastre a ajustes; Place() se encarga de los límites.
-void Drag(int dx)
+void Drag(POINT p)
 {
+    if (grip == MOVE) { ChooseScreen(p); EnsureWindow(); }
+    if (!tray) return;
     RECT t;
     GetWindowRect(tray, &t);
-    int left = grabArea.left, right = grabArea.right;
-    int narrowest = int(NARROWEST * scale), widest = int(WIDEST * scale);
+    float s = GetDpiForWindow(tray) / 96.0f; // cada pantalla puede tener su zoom
+    int left = grabArea.left, right = grabArea.right, dx = p.x - grabPoint.x;
+    int narrowest = int(NARROWEST * s), widest = int(WIDEST * s);
     if (grip == MOVE)
     {
         // Al pasar el centro por encima de Inicio, salta al otro lado si hay sitio.
         RECT start = StartButton();
-        left += dx;
-        right += dx;
-        int wanted = (left + right) / 2 < (start.left + start.right) / 2 ? LEFT : RIGHT;
-        if (FindGap(wanted, scale)) side = wanted;
-        else FindGap(side, scale);
-        int width = min(right - left, highest - lowest);
+        int width = int((right - left) * s / grabScale);
+        left = p.x - int((grabPoint.x - grabArea.left) * s / grabScale);
+        int center = left + width / 2, wanted = center < (start.left + start.right) / 2 ? LEFT : RIGHT;
+        if (!FindGap(wanted, s, center))
+        {
+            wanted = wanted == LEFT ? RIGHT : LEFT;
+            if (!FindGap(wanted, s, center)) return;
+        }
+        side = wanted;
+        width = min(width, highest - lowest);
         left = max(lowest, min(left, highest - width));
         right = left + width;
     }
@@ -1075,9 +1310,9 @@ void Drag(int dx)
     if (grip != SIZE_RIGHT || settings.side != AUTO || side == RIGHT)
     {
         settings.side = side;
-        settings.pos = max(0, side == LEFT ? int(left - t.left) : highest - right) / scale;
+        settings.pos = max(0, side == LEFT ? int(left - t.left) : RightEnd(s) - right) / s;
     }
-    if (grip != MOVE) settings.width = max(NARROWEST, min(WIDEST, (right - left) / scale));
+    if (grip != MOVE) settings.width = max(NARROWEST, min(WIDEST, (right - left) / s));
     Refresh(false);
 }
 
@@ -1107,7 +1342,7 @@ void DragTick()
     if (dragging)
     {
         SetCursor(LoadCursorW(nullptr, (PCWSTR)(grip == MOVE ? IDC_SIZEALL : IDC_SIZEWE)));
-        Drag(dx);
+        Drag(p);
     }
     if (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) >= 0) EndDrag();
 }
@@ -1134,6 +1369,7 @@ LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l)
         grip = GripAt(GET_X_LPARAM(l));
         grabPoint = MousePoint();
         grabArea = area;
+        grabScale = scale;
         SetCapture(h);
         if (grip) SetTimer(hub, DRAG, 15, nullptr);
         Draw();
@@ -1150,8 +1386,9 @@ LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (click) Click(zone);
         return 0;
     }
+    case WM_MOUSEWHEEL: if (!grip) Wheel(GET_WHEEL_DELTA_WPARAM(w)); return 0;
     case WM_MBUTTONUP: // si no hay sitio para el texto no se vería ningún cambio: mejor no hacer nada
-        if (grip || settings.locked || (!compact && int(settings.width * scale + 0.5f) > highest - lowest)) return 0;
+        if (grip || settings.locked || (!compact && highest - lowest < int(READABLE * scale) && int(settings.width * scale + 0.5f) > highest - lowest)) return 0;
         compact = !compact;
         SaveSettings();
         Refresh(false);
@@ -1174,6 +1411,8 @@ LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM w, LPARAM l)
             Draw();
         }
         else if (w == DRAG) { if (grip) DragTick(); }
+        else if (w == VOLUME_SEND) SendVolume();
+        else if (w == VOLUME_HIDE) { HideVolume(); Draw(); }
         else { RequestManager(); Refresh(false); }
         return 0;
     case MSG_MANAGER: if (managerOp) OnManager(); return 0;

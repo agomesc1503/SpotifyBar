@@ -4,7 +4,7 @@
 
 ![SpotifyBar mostrando una canción, en reproducción y en pausa](docs/captura.png)
 
-SpotifyBar es un widget para Windows 11 que muestra lo que estás escuchando en Spotify y te deja controlarlo sin cambiar de ventana. Es un único `.exe` de 201 KB, sin instalador. No pide iniciar sesión ni se conecta a internet, salvo que actives el control de [otros dispositivos](#otros-dispositivos-opcional).
+SpotifyBar es un widget para Windows 11 que muestra lo que estás escuchando en Spotify y te deja controlarlo sin cambiar de ventana. Es un único `.exe` de 212 KB, sin instalador. No pide iniciar sesión ni se conecta a internet, salvo que actives el control de [otros dispositivos](#otros-dispositivos-opcional).
 
 ## ¿Por qué existe?
 
@@ -21,10 +21,11 @@ La barra de tareas siempre está a la vista y suele tener un hueco libre. Spotif
 | **⏭ Siguiente** | Salta a la siguiente canción |
 | **Clic en la canción** | Abre Spotify |
 | **Ratón sobre la canción** | Si el título o el artista no caben, el texto se desliza |
-| **Arrastrar el widget** | Lo mueve por la barra de tareas |
+| **Rueda del ratón** | Sube o baja el volumen de Spotify |
+| **Arrastrar el widget** | Lo mueve por la barra de tareas, también a la de otra pantalla |
 | **Arrastrar un borde** | Cambia su ancho |
 | **Clic central** | Deja solo la portada y los botones, o vuelve a mostrar el texto |
-| **Clic derecho** | Tamaños predefinidos, solo portada y botones, bloquear o restablecer la posición, conectar otros dispositivos, iniciar con Windows y salir |
+| **Clic derecho** | Volumen, tamaños predefinidos, solo portada y botones, bloquear o restablecer la posición, conectar otros dispositivos, iniciar con Windows y salir |
 
 ### A tu medida
 
@@ -32,9 +33,13 @@ Hazlo tan ancho o tan pequeño como quieras, y enseñará lo que quepa: primero 
 
 Puede ir a cualquiera de los dos lados de los iconos, siempre que haya hueco, tanto si están centrados como alineados a la izquierda.
 
+¿Varias pantallas? Arrástralo hasta la barra de la que quieras. Si no hay barra en las demás, actívala en **Configuración → Personalización → Barra de tareas → Comportamientos de la barra de tareas**. Si desconectas esa pantalla, el widget pasa a la principal y vuelve cuando la conectes.
+
+El volumen es solo el de Spotify. En este PC se cambia en el mezclador de Windows, así que no mueve el control de la aplicación de Spotify. En [otro dispositivo](#otros-dispositivos-opcional) cambia el de ese dispositivo, si lo permite.
+
 ### Sin molestar
 
-- **Se adapta al hueco libre.** Tiene en cuenta el botón de Widgets, el buscador y los iconos, y se recoloca cuando cambian. Si no cabe con el ancho que elegiste, deja solo la portada y los botones. Si tampoco caben, se oculta en lugar de tapar iconos.
+- **Se adapta al hueco libre.** Tiene en cuenta el botón de Widgets (el del tiempo), el buscador, los iconos y los widgets de otros programas, y se recoloca cuando cambian. Si no cabe con el ancho que elegiste, se estrecha, y si el texto ya no se leería, deja solo la portada y los botones. Si tampoco caben, se oculta en lugar de tapar iconos.
 - **Desaparece cuando no hace falta:** si no hay nada que mostrar o con algo a pantalla completa. Si necesitas su menú mientras está oculto, abre otra vez el `.exe`.
 - **Sigue el tema de Windows,** claro u oscuro.
 
@@ -80,7 +85,7 @@ Algunos dispositivos no admiten control remoto: en ellos verás la canción, per
 |---|---|
 | Memoria privada | 5 MB (unos 7 MB con otros dispositivos conectados) |
 | CPU | 0,22 s por minuto (un 0,4 % de un núcleo) |
-| Tamaño | 201 KB |
+| Tamaño | 212 KB |
 
 Medido en un solo equipo con Windows 11 y Spotify en reproducción en ese mismo PC. En el tuyo puede variar.
 

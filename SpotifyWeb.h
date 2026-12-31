@@ -24,6 +24,7 @@ struct Track
     Bitmap *art;
     bool playing;
     boolean canPlay, canNext, canPrev;
+    int volume; // 0 a 100; -1 si no se puede cambiar. Solo para otros dispositivos
 };
 
 Bitmap *Thumbnail(IStream *stream)
@@ -46,7 +47,7 @@ const DWORD SECURE = WINHTTP_FLAG_SECURE;
 const int CALLBACK_PORT = 8000;
 #define CALLBACK_ENCODED "http%3A%2F%2F127.0.0.1%3A8000%2Fcallback"
 
-enum Order { CONNECT, DISCONNECT, RESUME, PAUSE, SKIP, BACK };
+enum Order { CONNECT, DISCONNECT, RESUME, PAUSE, SKIP, BACK, VOLUME };
 enum Kind { PLAYING, NOTHING, EXPIRED, DENIED, HIDDEN, OFFLINE }; // HIDDEN: sesión privada
 
 struct Update // lo recibe y lo libera la ventana
@@ -58,7 +59,7 @@ struct Update // lo recibe y lo libera la ventana
 };
 
 // Compartido entre los dos hilos
-struct Item { Order order; LONG seq; WCHAR client[40]; };
+struct Item { Order order; LONG seq; int value; WCHAR client[40]; };
 SRWLOCK lock = SRWLOCK_INIT;
 Item queue[8];
 int queued;
@@ -410,6 +411,8 @@ void ReadPlayer(const char *json)
     t.canPlay = free && !True(Get(no, isPlaying ? "pausing" : "resuming"));
     t.canNext = free && !True(Get(no, "skipping_next"));
     t.canPrev = canSeek || canSkipBack;
+    const char *loud = Get(where, "volume_percent"), *adjustable = Get(where, "supports_volume");
+    t.volume = free && loud && isdigit((unsigned char)*loud) && !(adjustable && *adjustable == 'f') ? min(atoi(loud), 100) : -1;
 
     // La portada más pequeña que no se vea borrosa.
     char url[512] = "", candidate[512];
@@ -467,11 +470,12 @@ ULONGLONG Poll(int *result = nullptr)
     return max(blockedUntil, now + IDLE);
 }
 
-void Obey(Order order)
+void Obey(Order order, int value)
 {
     const WCHAR *verb = L"PUT";
     WCHAR path[160] = L"/v1/me/player/pause";
     if (order == RESUME) _snwprintf(path, 159, device[0] ? L"/v1/me/player/play?device_id=%hs" : L"/v1/me/player/play", device);
+    if (order == VOLUME) _snwprintf(path, 159, L"/v1/me/player/volume?volume_percent=%d", value);
     if (order == SKIP) { verb = L"POST"; lstrcpyW(path, L"/v1/me/player/next"); }
     if (order == BACK)
     {
@@ -670,7 +674,7 @@ DWORD WINAPI Run(void *)
             else if (item.order == DISCONNECT) { ForgetToken(); artUrl[0] = 0; blockedUntil = 0; }
             else if (refreshToken[0])
             {
-                if (GetTickCount64() >= blockedUntil) Obey(item.order);
+                if (GetTickCount64() >= blockedUntil) Obey(item.order, item.value);
                 due = max(blockedUntil, GetTickCount64() + 500); // Spotify tarda un poco en reflejar el cambio
                 again = true;
             }
@@ -704,7 +708,7 @@ void Start(HWND window, UINT update, UINT link)
     thread = CreateThread(nullptr, 256 << 10, Run, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 }
 
-bool Send(Order order, LONG seq, const WCHAR *id = L"")
+bool Send(Order order, LONG seq, const WCHAR *id = L"", int value = 0)
 {
     AcquireSRWLockExclusive(&lock);
     bool room = queued < 8;
@@ -713,6 +717,7 @@ bool Send(Order order, LONG seq, const WCHAR *id = L"")
         Item &item = queue[queued++];
         item.order = order;
         item.seq = seq;
+        item.value = value;
         lstrcpynW(item.client, id, 40);
     }
     ReleaseSRWLockExclusive(&lock);
